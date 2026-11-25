@@ -76,9 +76,11 @@ class ProductSchemaTests(unittest.TestCase):
         self.assertEqual(set(executions.indexes),set())
     def test_exact_linear_migration_chain(self):
         scripts=ScriptDirectory.from_config(Config(str(INI)))
-        self.assertEqual(scripts.get_heads(),['0009_economic_ledger_core'])
+        self.assertEqual(scripts.get_heads(),['0011_pre_dispatch_auth'])
         revisions=list(scripts.walk_revisions())
         self.assertEqual([(r.revision,r.down_revision) for r in revisions],[
+            ('0011_pre_dispatch_auth','0010_reconciliation_evidence'),
+            ('0010_reconciliation_evidence','0009_economic_ledger_core'),
             ('0009_economic_ledger_core','0008_usage_event_acl_hardening'),
             ('0008_usage_event_acl_hardening','0007_usage_events'),
             ('0007_usage_events','0006_snapshot_binding'),
