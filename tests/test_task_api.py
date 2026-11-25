@@ -51,13 +51,15 @@ class TaskApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await call(self.app,self.base+'/'+str(uuid4())))[0],200)
 
     async def test_actual_coordinator_submission_and_recovery(self):
-        from test_execution_service import Store
+        from test_execution_service import Store,fake_economic_components
         from jous_api.execution_service import ExecutionService
         from jous_supply.contracts import Outcome
         store=Store();self.project=store.project.id;self.base=f'/api/projects/{self.project}/tasks'
-        adapter=SimpleNamespace(execute=AsyncMock(return_value=Outcome('succeeded',response_text='Persisted')))
+        adapter=SimpleNamespace(execute=AsyncMock(return_value=Outcome('succeeded',response_text='Persisted',credential_authority_ref='ACCOUNT_A')))
         # Real coordinator; only persistence/identity and supplier are fixtures.
-        service=ExecutionService(store,adapter,admission=lambda route:None)
+        resolver,authorizer=fake_economic_components()
+        service=ExecutionService(store,adapter,credential_resolver=resolver,
+            economic_authorizer=authorizer,admission=lambda route:None)
         self.app.state.task_execution=service
         self.app.state.credential_verifier=SimpleNamespace(verify=AsyncMock(return_value='mapped'))
         status,value,headers=await call(self.app,self.base,'POST',body=self.body)

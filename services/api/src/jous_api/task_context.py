@@ -113,7 +113,7 @@ def validate_claim(values):
     if values['tokenizer_manifest_sha256'] != bytes.fromhex(MANIFEST_SHA256):
         raise ValueError('Invalid tokenizer manifest binding')
     request = {'schema_version':'jous.task.request.v1','prompt':values['prompt'],'task_context':values['context_package']['snapshot']['task_context'],
-               'logical_model_id':HF_ROUTE.logical_model_id,'route_id':HF_ROUTE.route_id}
+               'logical_model_id':values['logical_model_id'],'route_id':params['route_id']}
     if values['prompt'] != values['context_package']['snapshot']['prompt'] or hashlib.sha256(canonical(request)).digest()!=values['request_sha256']:
         raise ValueError('Invalid request binding')
     bounded(params,8192); bounded(evidence,8192)

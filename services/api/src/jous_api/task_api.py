@@ -11,6 +11,10 @@ router = APIRouter(prefix='/api/projects/{project_id}/tasks')
 
 
 class SubmitTask(BaseModel):
+    """Legacy route_id is retained for request/idempotency compatibility only.
+
+    It is never consulted by server-side candidate selection.
+    """
     model_config = ConfigDict(extra='forbid')
     prompt: str
     task_context: str | None = None

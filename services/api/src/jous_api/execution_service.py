@@ -6,13 +6,14 @@ from uuid import uuid4
 from dataclasses import asdict
 from fastapi import HTTPException
 from jous_supply.contracts import ExecutionRequest, Outcome, RouteUnavailable
-from jous_supply.registry import resolve, require_real_eligibility, catalog_digest
+from jous_supply.registry import require_real_eligibility, catalog_digest
 from jous_supply.token_budget import count, BRANCH
 from .task_context import assemble, bounded
 from .task_service import dto, request_hash, SubmissionResult
 from .supplier_dispatch import (DispatchAuthorityError, RejectingCredentialResolver,
                                 plan_dispatch, require_credential_match)
 from .economic_dispatch_authorization import DispatchAuthorizationRequest
+from .server_route_selection import ServerRouteSelector
 
 
 class OperationBudget:
@@ -29,6 +30,7 @@ class OperationBudget:
 
 class ExecutionService:
     def __init__(self, store, adapter, *, credential_resolver=None, economic_authorizer=None,
+                 route_selector=None,
                  admission=require_real_eligibility,
                  clock=lambda: datetime.now(timezone.utc), counter=count, monotonic=time.monotonic):
         # Alternate collaborators are dependency-injected in offline tests only.
@@ -37,6 +39,16 @@ class ExecutionService:
         self.store, self.adapter, self.admission, self.clock, self.counter = store, adapter, admission, clock, counter
         self.credential_resolver = credential_resolver or RejectingCredentialResolver()
         self.economic_authorizer = economic_authorizer
+        source = getattr(store, "server_route_candidates", None)
+        if route_selector is not None:
+            self.route_selector = route_selector
+        elif source is not None:
+            self.route_selector = ServerRouteSelector(
+                lambda unit, model_id, organization_id, at:
+                    unit.server_route_candidates(model_id, organization_id, at)
+            )
+        else:
+            self.route_selector = ServerRouteSelector()
 
     async def submit(self, principal, project_id, data):
         operation_end = OperationBudget(self.clock,self.monotonic)
@@ -53,18 +65,33 @@ class ExecutionService:
 
     async def _submit(self, principal, project_id, data, operation_end):
         self.remaining(operation_end)
-        digest = request_hash(data)
         inserted = False
         try:
             async with self.store.unit(principal, project_id, execute=True) as unit:
                 old = await unit.existing(data.client_request_id)
                 if old is not None:
+                    old_route_id = (old.request_parameters.get("route_id")
+                                    if isinstance(old.request_parameters, dict) else None)
+                    digest = request_hash(data, selected_route_id=old_route_id)
                     if old.request_sha256 != digest: raise HTTPException(409,'Request key already used')
                     return SubmissionResult(dto(old, await unit.outcome(old), now=self.clock()),200)
                 package, context_hash, system, user = assemble(unit.project, data.prompt, data.task_context, actor_id=unit.actor, captured_at=self.clock(), request_id=data.client_request_id)
-                route = resolve(data.logical_model_id, data.route_id)
                 n, evidence, manifest_hash = self.counter(system,user)
-                self.admission(route)  # Real HF denial is BEFORE durable claim.
+                selected = await self.route_selector.select(
+                    unit,
+                    data.logical_model_id,
+                    unit.project.organization_id,
+                    decision_time=self.clock(),
+                    input_token_bound=n,
+                    output_allowance=1024,
+                )
+                if selected is None:
+                    # No fabricated task/selected decision and no downstream
+                    # authorization, credential lookup, or supplier dispatch.
+                    raise RouteUnavailable('No economically eligible route')
+                route = selected.candidate.dispatch_route
+                self.admission(route)
+                digest = request_hash(data, selected_route_id=route.route_id)
                 parameters = {'schema_version':1,'route_id':route.route_id,'catalog_digest':catalog_digest(),
                     'route_snapshot':asdict(route),'limits':{'context_capacity':32768,'output_allowance':1024,'safety_margin':3277},
                     'execution':{'stream':False,'max_tokens':1024,'temperature':0.7,'enable_thinking':False}}
@@ -82,7 +109,13 @@ class ExecutionService:
                 self.remaining(operation_end)
                 task, inserted = await unit.claim(values)
                 if task is None: raise HTTPException(503,'Task unavailable')
+                if not inserted:
+                    persisted_route_id = (task.request_parameters.get("route_id")
+                                          if isinstance(task.request_parameters, dict) else None)
+                    digest = request_hash(data, selected_route_id=persisted_route_id)
                 if task.request_sha256 != digest: raise HTTPException(409,'Request key already used')
+                if inserted:
+                    await unit.persist_route_decision(task, selected)
                 task_id = task.id
             # Only successful exit (including confirmed COMMIT) grants local
             # dispatch ownership. Any exception above exits without supplier I/O.

@@ -6,7 +6,7 @@ from jous_api.task_permissions import authorize_project
 from jous_api.identity import AccessDenied,RequestIdentity
 from jous_api.permissions import permits
 from jous_api.task_context import validate_claim
-from test_execution_service import Store,data
+from test_execution_service import Store,data,fake_economic_components
 from jous_api.execution_service import ExecutionService
 from jous_supply.contracts import Outcome
 
@@ -27,7 +27,9 @@ class PermissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(permits('owner','task.execute'));self.assertTrue(permits('member','project.read'))
 
     async def test_nested_claim_evidence_tampering(self):
-        store=Store();service=ExecutionService(store,SimpleNamespace(execute=AsyncMock(return_value=Outcome('refused'))),admission=lambda route:None)
+        store=Store();resolver,authorizer=fake_economic_components()
+        service=ExecutionService(store,SimpleNamespace(execute=AsyncMock(return_value=Outcome('succeeded',response_text='fixture',usage={'input_tokens':1},usage_status='partial',credential_authority_ref='ACCOUNT_A'))),
+            credential_resolver=resolver,economic_authorizer=authorizer,admission=lambda route:None)
         await service.submit('mapped',store.project.id,data())
         from copy import deepcopy
         original=vars(next(iter(store.rows.values())))

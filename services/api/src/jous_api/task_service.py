@@ -15,10 +15,12 @@ from sqlalchemy import text
 from types import SimpleNamespace
 
 
-def request_hash(data):
-    # Exactly the normalized client request, not a mutable project snapshot.
+def request_hash(data, *, selected_route_id=None):
+    # Bind idempotency to Jous's persisted selection, never the client's
+    # compatibility route hint.
     return hashlib.sha256(canonical({'schema_version':'jous.task.request.v1','prompt': data.prompt, 'task_context': data.task_context,
-        'logical_model_id': data.logical_model_id, 'route_id': data.route_id})).digest()
+        'logical_model_id': data.logical_model_id,
+        'route_id': selected_route_id if selected_route_id is not None else data.route_id})).digest()
 
 
 class TaskDetailDTO(dict):
@@ -79,6 +81,59 @@ class SQLUnit:
     async def outcome(self, task):
         return await self.session.scalar(select(Execution).where(Execution.task_id == task.id,
             Execution.organization_id == self.project.organization_id, Execution.project_id == self.project.id))
+
+    async def route_economic_inputs(self, route_id, route_version, organization_id, at):
+        """Read reviewed price and opaque route funding bindings only.
+
+        The runtime projection deliberately excludes account_owner and
+        cost_bearer; E1C's processor authorization remains the authority for
+        bearer/account semantics.
+        """
+        pricing = (await self.session.execute(text("""SELECT
+            p.pricing_version_id,p.route_id,p.route_version,p.service_tier,p.currency,
+            p.billing_basis,p.input_price_per_1m,p.output_price_per_1m,
+            p.provider_fee_applicable,p.provider_request_fee_usd,
+            p.gateway_fee_applicable,p.gateway_request_fee_usd,p.fee_basis_verified,
+            p.source_type,p.source_evidence_id,p.reviewed_at,p.effective_from,p.valid_until,
+            p.pricing_status,FALSE AS revoked
+          FROM public.route_pricing_versions p
+          WHERE p.route_id=:route_id AND p.route_version=:route_version
+            AND p.pricing_status='approved' AND p.effective_from<=:at AND :at<p.valid_until
+            AND NOT EXISTS (SELECT 1 FROM public.route_pricing_revocations r
+                            WHERE r.pricing_version_id=p.pricing_version_id)
+          ORDER BY p.effective_from DESC,p.pricing_version_id
+          LIMIT 2"""), {"route_id": route_id, "route_version": route_version, "at": at})).mappings().all()
+        funding = (await self.session.execute(text("""SELECT
+            funding_authority_id,authority_version,authority_digest,scope,organization_id,
+            supplier_id,route_id,route_version,credential_authority_ref
+          FROM public.supplier_funding_authorities
+          WHERE route_id=:route_id AND route_version=:route_version
+            AND credential_authority_ref IS NOT NULL
+            AND length(pg_catalog.btrim(credential_authority_ref))>0
+            AND (scope='JOUS_GLOBAL' OR (scope='ORGANIZATION' AND organization_id=:organization_id))
+          ORDER BY authority_version DESC,funding_authority_id
+          LIMIT 2"""), {"route_id": route_id, "route_version": route_version,
+                         "organization_id": organization_id})).mappings().all()
+        # Overlapping approved prices or multiple applicable funding records
+        # are ambiguous; never resolve them by selecting an arbitrary row.
+        return (pricing[0] if len(pricing) == 1 else None), [dict(row) for row in funding]
+
+    async def persist_route_decision(self, task, selection):
+        from .server_route_selection import decision_insert_values
+        values = decision_insert_values(task, selection)
+        await self.session.execute(text("""INSERT INTO public.route_decisions
+          (task_id,organization_id,project_id,actor_user_id,dispatch_claim_id,
+           decision_version,selector_version,logical_model_id,logical_model_version,decided_at,
+           pricing_version_id,selected_route_id,selected_route_version,service_tier,currency,
+           billing_basis,input_token_bound,output_allowance,estimated_cost_usd,
+           decision_snapshot,snapshot_sha256,funding_authority_id,
+           funding_authority_version,funding_authority_digest)
+          VALUES (:task_id,:organization_id,:project_id,:actor_user_id,:dispatch_claim_id,
+           :decision_version,:selector_version,:logical_model_id,:logical_model_version,:decided_at,
+           :pricing_version_id,:selected_route_id,:selected_route_version,:service_tier,:currency,
+           :billing_basis,:input_token_bound,:output_allowance,:estimated_cost_usd,
+           :decision_snapshot,:snapshot_sha256,:funding_authority_id,
+           :funding_authority_version,:funding_authority_digest)"""), values)
 
     async def dispatch_context(self, task):
         """Read the exact persisted decision and bound non-secret authority in the auth transaction."""

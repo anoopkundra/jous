@@ -21,7 +21,12 @@ class Store:
     def __init__(self):
         self.project=SimpleNamespace(id=uuid4(),organization_id=uuid4(),name='My First Project',description='Context')
         self.actor=uuid4(); self.rows={}; self.outcomes={}; self.depth=0; self.calls=0
-        self.decision=None; self.funding_authority=None
+        self.events=[];self.candidate_calls=0
+        self.decision=None
+        self.funding_authority={"funding_authority_id":uuid4(),"authority_version":1,
+            "authority_digest":b"f"*32,"scope":"JOUS_GLOBAL","organization_id":None,
+            "supplier_id":HF_ROUTE.supplier_id,"route_id":HF_ROUTE.route_id,"route_version":1,
+            "credential_authority_ref":"ACCOUNT_A"}
         self.denied=set(); self.uncertain=False; self.fail_finalize=False
         self.lock=asyncio.Lock()
 
@@ -49,6 +54,45 @@ class Store:
         if key not in self.rows:raise HTTPException(404)
         return self.rows[key]
     async def outcome(self,task):return self.outcomes.get(task.id)
+    async def server_route_candidates(self,logical_model_id,organization_id,at):
+        self.events.append("evaluate")
+        self.candidate_calls+=1
+        from decimal import Decimal
+        from jous_api.server_route_selection import RouteCandidate
+        from jous_api.route_economics import PricingVersion, RouteVersion
+        route=RouteVersion(route_id=HF_ROUTE.route_id,version=1,logical_model_id=HF_ROUTE.logical_model_id,
+            logical_model_version=1,supplier_id=HF_ROUTE.supplier_id,
+            supplier_native_model_id=HF_ROUTE.supplier_native_model_id,underlying_provider=HF_ROUTE.underlying_provider,
+            route_kind="gateway",gateway_id="hugging_face_inference_providers",provider_selection="pinned",
+            service_tier="standard",capabilities=("text_generation",),context_capacity=32768,
+            operational_enabled=True,admission_authorized=True,token_authority_status="verified",
+            route_authority_id="unit-test-route-authority")
+        pricing=PricingVersion(pricing_version_id="price-v1",route_id=HF_ROUTE.route_id,route_version=1,
+            service_tier="standard",currency="USD",input_price_per_1m=Decimal("0.08"),
+            output_price_per_1m=Decimal("0.28"),provider_request_fee=None,gateway_request_fee=None,
+            fee_basis_verified=True,source_type="manual_review",source_evidence_id="unit-test-evidence",
+            reviewed_at=at,effective_from=at.replace(year=at.year-1),valid_until=at.replace(year=at.year+1),
+            status="approved",provider_fee_applicable=False,gateway_fee_applicable=False)
+        return (RouteCandidate(HF_ROUTE,route,pricing,self.funding_authority),)
+    async def route_economic_inputs(self,route_id,route_version,organization_id,at):
+        return None,[]
+    async def persist_route_decision(self,task,selection):
+        self.events.append("persist")
+        if self.decision is not None:return
+        funding=selection.candidate.funding_binding
+        self.decision={"task_id":task.id,"organization_id":task.organization_id,
+            "project_id":task.project_id,"actor_user_id":task.actor_user_id,
+            "dispatch_claim_id":task.dispatch_claim_id,"logical_model_id":task.logical_model_id,
+            "logical_model_version":selection.decision.logical_model_version,
+            "selected_route_id":selection.decision.selected_route_id,
+            "selected_route_version":selection.decision.selected_route_version,
+            "pricing_version_id":selection.decision.selected_pricing_version_id,
+            "pricing_authority_id":selection.decision.selected_pricing_version_id,
+            "pricing_route_id":selection.decision.selected_route_id,"pricing_route_version":1,
+            "pricing_status":"approved","pricing_is_revoked":False,
+            "funding_authority_id":funding["funding_authority_id"],
+            "funding_authority_version":funding["authority_version"],
+            "funding_authority_digest":funding["authority_digest"]}
     async def dispatch_context(self,task):
         if callable(self.decision): return self.decision(task),self.funding_authority
         return self.decision,self.funding_authority
@@ -61,18 +105,37 @@ class Store:
 
 
 def data(**changes):
-    return SubmitTask.model_validate(dict(prompt='Summarize this project',task_context=None,
-        logical_model_id=HF_ROUTE.logical_model_id,route_id=HF_ROUTE.route_id,client_request_id=uuid4(),**changes))
+    values=dict(prompt='Summarize this project',task_context=None,
+        logical_model_id=HF_ROUTE.logical_model_id,route_id=HF_ROUTE.route_id,client_request_id=uuid4())
+    values.update(changes)
+    return SubmitTask.model_validate(values)
+
+
+def fake_economic_components():
+    from jous_api.economic_dispatch_authorization import DispatchAuthorization
+    from jous_supply.contracts import ResolvedSupplierCredential
+    class Authorizer:
+        async def authorize(self,request):
+            return DispatchAuthorization(True,"authorized","ACCOUNT_A",request.route_id,
+                request.route_version,request.supplier_id,request.underlying_provider)
+    class Resolver:
+        async def resolve(self,binding):
+            return ResolvedSupplierCredential("ACCOUNT_A",HF_ROUTE.supplier_id,
+                HF_ROUTE.underlying_provider,"fake-only-secret")
+    return Resolver(),Authorizer()
 
 
 class LifecycleTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.store=Store()
-        async def execute(request):
+        async def execute(request,credential=None):
             self.assertEqual(self.store.depth,0)
-            return Outcome('succeeded',response_text='Actual mock result',usage={'input_tokens':7},usage_status='partial')
+            return Outcome('succeeded',response_text='Actual mock result',usage={'input_tokens':7},usage_status='partial',
+                           credential_authority_ref='ACCOUNT_A')
         self.adapter=SimpleNamespace(execute=AsyncMock(side_effect=execute))
-        self.service=ExecutionService(self.store,self.adapter,admission=lambda route:None)
+        resolver,authorizer=fake_economic_components()
+        self.service=ExecutionService(self.store,self.adapter,credential_resolver=resolver,
+            economic_authorizer=authorizer,admission=lambda route:None)
 
     async def test_success_returns_persisted_result_without_db_during_io(self):
         result=await self.service.submit('mapped',self.store.project.id,data())
@@ -89,7 +152,65 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_duplicate_same_key_never_redispatches(self):
         request=data();a=await self.service.submit('mapped',self.store.project.id,request)
         b=await self.service.submit('mapped',self.store.project.id,request)
-        self.assertEqual(a,b);self.adapter.execute.assert_awaited_once()
+        c=await self.service.submit('mapped',self.store.project.id,data(
+            prompt=request.prompt,task_context=request.task_context,
+            logical_model_id=request.logical_model_id,route_id="client-route-changed",
+            client_request_id=request.client_request_id))
+        self.assertEqual(a,b);self.assertEqual(a,c);self.adapter.execute.assert_awaited_once()
+        self.assertEqual(self.store.candidate_calls,1)
+
+    async def test_client_route_id_is_not_selection_authority(self):
+        result=await self.service.submit('mapped',self.store.project.id,data(route_id="client-forced-route"))
+        task=next(iter(self.store.rows.values()))
+        self.assertEqual(task.request_parameters["route_id"],HF_ROUTE.route_id)
+        self.assertEqual(self.store.decision["selected_route_id"],HF_ROUTE.route_id)
+        self.assertEqual(result["supplier"],HF_ROUTE.supplier_id)
+
+    async def test_no_eligible_route_stops_before_task_authority_or_dispatch(self):
+        from dataclasses import replace
+        from jous_api.server_route_selection import ServerRouteSelector, _route_version
+        resolver=SimpleNamespace(resolve=AsyncMock())
+        authorizer=SimpleNamespace(authorize=AsyncMock())
+        async def blocked_qwen(unit,model_id,organization_id,at):
+            candidates=await self.store.server_route_candidates(model_id,organization_id,at)
+            return (replace(candidates[0],route=_route_version(HF_ROUTE)),)
+        self.service=ExecutionService(self.store,self.adapter,route_selector=ServerRouteSelector(blocked_qwen),
+            credential_resolver=resolver,economic_authorizer=authorizer,admission=lambda route:None)
+        with self.assertRaises(HTTPException) as error:
+            await self.service.submit('mapped',self.store.project.id,data(route_id=HF_ROUTE.route_id))
+        self.assertEqual(error.exception.status_code,503)
+        self.assertFalse(self.store.rows)
+        authorizer.authorize.assert_not_awaited();resolver.resolve.assert_not_awaited()
+        self.adapter.execute.assert_not_awaited()
+        self.assertFalse(HF_ROUTE.real_execution_eligible)
+        self.assertEqual(_route_version(HF_ROUTE).token_authority_status,"unresolved")
+
+    async def test_decision_is_persisted_before_authorization_credentials_and_adapter(self):
+        from jous_api.economic_dispatch_authorization import DispatchAuthorization
+        from jous_supply.contracts import ResolvedSupplierCredential
+        events=self.store.events
+        class Authorizer:
+            async def authorize(inner,request):
+                events.append("authorization")
+                self.assertEqual(self.store.decision["funding_authority_id"],request.funding_authority_id)
+                return DispatchAuthorization(True,"authorized","ACCOUNT_A",request.route_id,
+                    request.route_version,request.supplier_id,request.underlying_provider)
+        class Resolver:
+            async def resolve(inner,binding):
+                events.append("credential")
+                return ResolvedSupplierCredential("ACCOUNT_A",HF_ROUTE.supplier_id,
+                    HF_ROUTE.underlying_provider,"fake-only-secret")
+        async def adapter(request,credential):
+            events.append("adapter")
+            return Outcome('succeeded',response_text='fixture',credential_authority_ref=credential.credential_authority_ref)
+        self.adapter.execute.side_effect=adapter
+        self.service=ExecutionService(self.store,self.adapter,credential_resolver=Resolver(),
+            economic_authorizer=Authorizer(),admission=lambda route:None)
+        await self.service.submit('mapped',self.store.project.id,data())
+        self.assertEqual(events,["evaluate","persist","authorization","credential","adapter"])
+        self.assertEqual(self.store.decision["pricing_version_id"],"price-v1")
+        self.assertEqual(self.store.decision["funding_authority_version"],1)
+        self.assertEqual(self.store.decision["funding_authority_digest"],b"f"*32)
 
     async def test_different_request_same_key_conflicts(self):
         request=data();await self.service.submit('mapped',self.store.project.id,request)
@@ -151,7 +272,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             if self.store.calls==2:ticks[0]=now+timedelta(seconds=25)
             return task
         self.store.task=preflight
-        async def execute(request):
+        async def execute(request,credential=None):
             self.assertEqual(request.deadline,now+timedelta(seconds=35))
             ticks[0]=request.deadline
             raise TimeoutError()
@@ -174,9 +295,9 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_full_initial_supplier_budget_never_exceeds_twenty(self):
         now=datetime.now(timezone.utc);self.service.clock=lambda:now;self.service.monotonic=lambda:0
-        async def execute(request):
+        async def execute(request,credential=None):
             self.assertEqual((request.deadline-now).total_seconds(),20)
-            return Outcome('succeeded',response_text='Result')
+            return Outcome('succeeded',response_text='Result',credential_authority_ref='ACCOUNT_A')
         self.adapter.execute.side_effect=execute
         await self.service.submit('mapped',self.store.project.id,data())
 
@@ -281,6 +402,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         resolver.resolve.assert_not_awaited()
         self.adapter.execute.assert_not_awaited()
         self.assertEqual(result['execution']['error_code'],'not_dispatched')
+        self.assertIsNotNone(self.store.decision)
 
     async def test_adapter_provenance_mismatch_does_not_persist_execution(self):
         from jous_supply.contracts import ResolvedSupplierCredential
@@ -344,7 +466,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         def observed_timeout(seconds):
             allowances.append(seconds)
             return real_timeout(seconds) # Actual asyncio timeout, not a fake timer.
-        async def execute(request):
+        async def execute(request,credential=None):
             self.assertEqual(self.store.depth,0)
             self.assertLess(clock(),now) # Actual dispatch sees wall-clock rollback.
             self.assertGreater((request.deadline-clock()).total_seconds(),20)
@@ -369,7 +491,9 @@ class SQLStoreTests(unittest.IsolatedAsyncioTestCase):
         from sqlalchemy.dialects.postgresql import dialect
         from jous_api.task_service import SQLUnit
         from jous_api.task_models import Task
-        store=Store();service=ExecutionService(store,SimpleNamespace(execute=AsyncMock(return_value=Outcome('succeeded',response_text='x'))),admission=lambda route:None)
+        store=Store();resolver,authorizer=fake_economic_components()
+        service=ExecutionService(store,SimpleNamespace(execute=AsyncMock(return_value=Outcome('succeeded',response_text='x',credential_authority_ref='ACCOUNT_A'))),
+            credential_resolver=resolver,economic_authorizer=authorizer,admission=lambda route:None)
         await service.submit('mapped',store.project.id,data())
         task=next(iter(store.rows.values()));values={k:v for k,v in vars(task).items() if k!='created_at'}
         empty_decision=SimpleNamespace(mappings=lambda:SimpleNamespace(one_or_none=lambda:None))
