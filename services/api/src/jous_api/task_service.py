@@ -32,9 +32,10 @@ class TaskSummaryDTO(dict):
 
 
 class SubmissionResult(dict):
-    def __init__(self, value, status):
+    def __init__(self, value, status, *, economic_usage_event_id=None):
         super().__init__(value)
         self.http_status = status
+        self.economic_usage_event_id = economic_usage_event_id
 
 
 def dto(task, outcome=None, *, now=None):
@@ -214,7 +215,7 @@ class SQLUnit:
             dispatch_route = resolve(task.logical_model_id, decision.selected_route_id)
         event = normalize_execution(task, row, route_decision=decision, dispatch_route=dispatch_route)
         await persist_usage_event(self.session, event)
-        return row
+        return event.usage_event_id
 
     async def page(self, limit, after):
         stmt = select(Task).where(*self.scope())

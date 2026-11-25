@@ -46,7 +46,12 @@ def create_app(settings: Settings | None = None, *, database_factory=None) -> Fa
                     if processor_authorizer is not None:
                         await processor_authorizer.dispose()
                 finally:
-                    await database.dispose()
+                    try:
+                        economic_processor = getattr(application.state, "economic_post_execution_processor", None)
+                        if economic_processor is not None:
+                            await economic_processor.dispose()
+                    finally:
+                        await database.dispose()
                 logger.info("", extra={"event": "shutdown"})
 
     application = FastAPI(title=settings.service_name, version="0.1.0", docs_url=None,

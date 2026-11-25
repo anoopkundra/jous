@@ -2,7 +2,7 @@
 import time
 import asyncio
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 from dataclasses import asdict
 from fastapi import HTTPException
 from jous_supply.contracts import ExecutionRequest, Outcome, RouteUnavailable
@@ -30,7 +30,7 @@ class OperationBudget:
 
 class ExecutionService:
     def __init__(self, store, adapter, *, credential_resolver=None, economic_authorizer=None,
-                 route_selector=None,
+                 economic_processor=None, logger=None, route_selector=None,
                  admission=require_real_eligibility,
                  clock=lambda: datetime.now(timezone.utc), counter=count, monotonic=time.monotonic):
         # Alternate collaborators are dependency-injected in offline tests only.
@@ -39,6 +39,8 @@ class ExecutionService:
         self.store, self.adapter, self.admission, self.clock, self.counter = store, adapter, admission, clock, counter
         self.credential_resolver = credential_resolver or RejectingCredentialResolver()
         self.economic_authorizer = economic_authorizer
+        self.economic_processor = economic_processor
+        self.logger = logger
         source = getattr(store, "server_route_candidates", None)
         if route_selector is not None:
             self.route_selector = route_selector
@@ -54,9 +56,27 @@ class ExecutionService:
         operation_end = OperationBudget(self.clock,self.monotonic)
         try:
             async with asyncio.timeout(40):
-                return await self._submit(principal, project_id, data, operation_end)
+                result = await self._submit(principal, project_id, data, operation_end)
         except TimeoutError:
             raise HTTPException(503,'Task outcome unavailable') from None
+        usage_event_id = result.economic_usage_event_id
+        if usage_event_id is not None and self.economic_processor is not None:
+            try:
+                processed = await self.economic_processor.process_usage_event_economics(usage_event_id)
+                if processed.status != "processed":
+                    self._log_economic_deferral(result.get("id"))
+            except Exception:
+                # Execution + UsageEvent are already committed. Economic work is
+                # recoverable and must never change that outcome or redispatch.
+                self._log_economic_deferral(result.get("id"))
+        return result
+
+    def _log_economic_deferral(self, task_id):
+        if self.logger is not None:
+            self.logger.warning("", extra={
+                "event": "post_execution_economics_deferred",
+                "task_id": task_id,
+            })
 
     def remaining(self, operation_end):
         remaining = operation_end.remaining(self.clock,self.monotonic)
@@ -177,12 +197,16 @@ class ExecutionService:
                 )
                 require_credential_match(plan, credential)
         except (RouteUnavailable, DispatchAuthorityError, ValueError):
-            return SubmissionResult(await self._finalize(principal,project_id,task_id,Outcome('known_error',error_code='not_dispatched'),operation_end),201)
+            result, usage_event_id = await self._finalize(principal,project_id,task_id,
+                Outcome('known_error',error_code='not_dispatched'),operation_end)
+            return SubmissionResult(result,201,economic_usage_event_id=usage_event_id)
         # No store/session/connection scope exists across supplier I/O.
         remaining = self.remaining(operation_end)
         supplier_timeout = min(20,remaining-5,supplier_end-self.monotonic())
         if supplier_timeout < 1:
-            return SubmissionResult(await self._finalize(principal,project_id,task_id,Outcome('known_error',error_code='not_dispatched'),operation_end),201)
+            result, usage_event_id = await self._finalize(principal,project_id,task_id,
+                Outcome('known_error',error_code='not_dispatched'),operation_end)
+            return SubmissionResult(result,201,economic_usage_event_id=usage_event_id)
         # The wall deadline is evidence only. Runtime authority is the fixed,
         # decreasing monotonic allowance, never reconstructed from this timestamp.
         deadline = min(deadline, self.clock()+timedelta(seconds=supplier_timeout))
@@ -209,8 +233,9 @@ class ExecutionService:
                 # The supplier call may have happened, so retain the frozen unknown-gap
                 # behavior rather than creating an Execution with false provenance.
                 raise HTTPException(503,'Execution outcome unavailable') from None
-        result = await self._finalize(principal,project_id,task_id,outcome,operation_end)
-        return SubmissionResult(result,202 if result['status']=='claimed' else 201)
+        result, usage_event_id = await self._finalize(principal,project_id,task_id,outcome,operation_end)
+        return SubmissionResult(result,202 if result['status']=='claimed' else 201,
+                                economic_usage_event_id=usage_event_id)
 
     async def _finalize(self,principal,project_id,task_id,outcome,operation_end):
         self.remaining(operation_end)
@@ -218,10 +243,11 @@ class ExecutionService:
             task = await unit.task(task_id)
             if unit.actor != task.actor_user_id: raise HTTPException(403,'Task unavailable')
             self.remaining(operation_end)
-            await unit.finalize(task,outcome)
+            usage_event_id = await unit.finalize(task,outcome)
         self.remaining(operation_end)
         # Never return an in-memory supplier result, even when INSERT flushed.
-        return await self.read(principal,project_id,task_id)
+        result = await self.read(principal,project_id,task_id)
+        return result, usage_event_id if isinstance(usage_event_id, UUID) else None
 
     async def read(self,principal,project_id,task_id):
         async with self.store.unit(principal,project_id) as unit:

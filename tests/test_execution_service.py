@@ -143,6 +143,56 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.store.rows),1);self.assertEqual(len(self.store.outcomes),1)
         self.assertNotIn('organization_id',result);self.assertNotIn('provider_response_id',result['execution'])
 
+    async def test_post_execution_economics_runs_after_finalization_and_transaction_close(self):
+        usage_event_id=uuid4();events=[]
+        class FinalizingStore(Store):
+            async def finalize(inner,task,outcome):
+                row=await super(FinalizingStore,inner).finalize(task,outcome)
+                events.append("finalized")
+                return usage_event_id
+        store=FinalizingStore();self.store=store
+        async def execute(request,credential=None):
+            events.append("supplier")
+            return Outcome('succeeded',response_text='result',usage_status='unavailable',
+                           credential_authority_ref=credential.credential_authority_ref)
+        adapter=SimpleNamespace(execute=AsyncMock(side_effect=execute))
+        processor=SimpleNamespace(process_usage_event_economics=AsyncMock())
+        async def process(event_id):
+            events.append("economics")
+            self.assertEqual(event_id,usage_event_id)
+            self.assertEqual(store.depth,0)
+            self.assertEqual(len(store.outcomes),1)
+            return SimpleNamespace(status="processed")
+        processor.process_usage_event_economics.side_effect=process
+        resolver,authorizer=fake_economic_components()
+        service=ExecutionService(store,adapter,credential_resolver=resolver,
+            economic_authorizer=authorizer,economic_processor=processor,admission=lambda route:None)
+        result=await service.submit('mapped',store.project.id,data())
+        self.assertEqual(result['execution']['status'],'succeeded')
+        self.assertEqual(events,["supplier","finalized","economics"])
+        processor.process_usage_event_economics.assert_awaited_once_with(usage_event_id)
+
+    async def test_post_execution_economic_failure_preserves_success_without_redispatch(self):
+        usage_event_id=uuid4()
+        class FinalizingStore(Store):
+            async def finalize(inner,task,outcome):
+                await super(FinalizingStore,inner).finalize(task,outcome)
+                return usage_event_id
+        store=FinalizingStore();self.store=store
+        adapter=SimpleNamespace(execute=AsyncMock(return_value=Outcome(
+            'succeeded',response_text='result',usage_status='unavailable',
+            credential_authority_ref="ACCOUNT_A")))
+        processor=SimpleNamespace(process_usage_event_economics=AsyncMock(
+            side_effect=RuntimeError("private processor failure")))
+        resolver,authorizer=fake_economic_components()
+        service=ExecutionService(store,adapter,credential_resolver=resolver,
+            economic_authorizer=authorizer,economic_processor=processor,admission=lambda route:None)
+        result=await service.submit('mapped',store.project.id,data())
+        self.assertEqual(result['execution']['status'],'succeeded')
+        self.assertEqual(len(store.outcomes),1)
+        adapter.execute.assert_awaited_once()
+        processor.process_usage_event_economics.assert_awaited_once_with(usage_event_id)
+
     async def test_real_route_denied_before_claim(self):
         self.service=ExecutionService(self.store,self.adapter)
         with self.assertRaises(HTTPException) as e:await self.service.submit('mapped',self.store.project.id,data())
