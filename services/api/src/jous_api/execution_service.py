@@ -12,6 +12,7 @@ from .task_context import assemble, bounded
 from .task_service import dto, request_hash, SubmissionResult
 from .supplier_dispatch import (DispatchAuthorityError, RejectingCredentialResolver,
                                 plan_dispatch, require_credential_match)
+from .economic_dispatch_authorization import DispatchAuthorizationRequest
 
 
 class OperationBudget:
@@ -27,13 +28,15 @@ class OperationBudget:
 
 
 class ExecutionService:
-    def __init__(self, store, adapter, *, credential_resolver=None, admission=require_real_eligibility,
+    def __init__(self, store, adapter, *, credential_resolver=None, economic_authorizer=None,
+                 admission=require_real_eligibility,
                  clock=lambda: datetime.now(timezone.utc), counter=count, monotonic=time.monotonic):
         # Alternate collaborators are dependency-injected in offline tests only.
         # Product composition always uses these defaults and the denied HF adapter.
         self.monotonic = monotonic
         self.store, self.adapter, self.admission, self.clock, self.counter = store, adapter, admission, clock, counter
         self.credential_resolver = credential_resolver or RejectingCredentialResolver()
+        self.economic_authorizer = economic_authorizer
 
     async def submit(self, principal, project_id, data):
         operation_end = OperationBudget(self.clock,self.monotonic)
@@ -90,6 +93,7 @@ class ExecutionService:
         try:
             credential = None
             plan = None
+            authorization = None
             async with self.store.unit(principal,project_id,execute=True) as unit:
                 task = await unit.task(task_id)
                 if unit.actor != task.actor_user_id: raise HTTPException(403,'Task unavailable')
@@ -109,7 +113,35 @@ class ExecutionService:
                 deadline = min(task.dispatch_deadline_at, self.clock()+timedelta(seconds=min(20,remaining-5)))
             # Resolve only after the authorized database transaction is closed.
             if plan.funding_authority is not None:
-                credential = await self.credential_resolver.resolve(plan.funding_authority)
+                if self.economic_authorizer is None or decision is None:
+                    raise DispatchAuthorityError("Economic funding authorization is unavailable")
+                authorization = await self.economic_authorizer.authorize(
+                    DispatchAuthorizationRequest(
+                        task_id=task.id,
+                        organization_id=task.organization_id,
+                        project_id=task.project_id,
+                        actor_user_id=task.actor_user_id,
+                        dispatch_claim_id=task.dispatch_claim_id,
+                        funding_authority_id=decision["funding_authority_id"],
+                        funding_authority_version=decision["funding_authority_version"],
+                        funding_authority_digest=bytes(decision["funding_authority_digest"]),
+                        route_id=plan.route.route_id,
+                        route_version=decision["selected_route_version"],
+                        supplier_id=plan.route.supplier_id,
+                        underlying_provider=plan.route.underlying_provider,
+                    )
+                )
+                if (not authorization.authorized or
+                    authorization.credential_authority_ref !=
+                        plan.funding_authority.get("credential_authority_ref") or
+                    authorization.route_id != plan.route.route_id or
+                    authorization.route_version != decision["selected_route_version"] or
+                    authorization.supplier_id != plan.route.supplier_id or
+                    authorization.underlying_provider != plan.route.underlying_provider):
+                    raise DispatchAuthorityError("Economic funding authorization denied")
+                credential = await self.credential_resolver.resolve(
+                    authorization.resolver_binding()
+                )
                 require_credential_match(plan, credential)
         except (RouteUnavailable, DispatchAuthorityError, ValueError):
             return SubmissionResult(await self._finalize(principal,project_id,task_id,Outcome('known_error',error_code='not_dispatched'),operation_end),201)

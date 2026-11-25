@@ -11,6 +11,7 @@ from jous_api.identity import AccessDenied
 from jous_api.task_api import SubmitTask
 from jous_api.task_context import validate_claim
 from jous_api.execution_service import ExecutionService, OperationBudget
+from jous_api.economic_dispatch_authorization import DispatchAuthorization
 from jous_supply.contracts import Outcome
 from jous_supply.registry import HF_ROUTE
 from jous_supply.token_budget import count
@@ -196,17 +197,33 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                 "funding_authority_digest":digest}
         self.store.decision=decision
         credential=ResolvedSupplierCredential("ACCOUNT_A",HF_ROUTE.supplier_id,HF_ROUTE.underlying_provider,"fake-secret-v1")
-        resolver=SimpleNamespace(resolve=AsyncMock(return_value=credential))
+        call_order=[]
+        async def resolve(binding):
+            call_order.append("credential")
+            self.assertEqual(binding["credential_authority_ref"],"ACCOUNT_A")
+            return credential
+        resolver=SimpleNamespace(resolve=AsyncMock(side_effect=resolve))
+        async def authorize(request):
+            call_order.append("authorization")
+            return DispatchAuthorization(True,"authorized","ACCOUNT_A",HF_ROUTE.route_id,1,
+                HF_ROUTE.supplier_id,HF_ROUTE.underlying_provider)
+        authorizer=SimpleNamespace(authorize=AsyncMock(return_value=DispatchAuthorization(
+            True,"authorized","ACCOUNT_A",HF_ROUTE.route_id,1,HF_ROUTE.supplier_id,
+            HF_ROUTE.underlying_provider)))
+        authorizer.authorize.side_effect=authorize
         async def dispatch(request,received):
             self.assertEqual(self.store.depth,0)
             self.assertEqual(request.route_id,HF_ROUTE.route_id)
             self.assertIs(received,credential)
             return Outcome('succeeded',response_text='mock',credential_authority_ref=received.credential_authority_ref)
         self.adapter.execute.side_effect=dispatch
-        self.service=ExecutionService(self.store,self.adapter,credential_resolver=resolver,admission=lambda route:None)
+        self.service=ExecutionService(self.store,self.adapter,credential_resolver=resolver,
+            economic_authorizer=authorizer,admission=lambda route:None)
         result=await self.service.submit('mapped',self.store.project.id,data())
         self.adapter.execute.assert_awaited_once()
         self.assertEqual(resolver.resolve.await_count,1)
+        authorizer.authorize.assert_awaited_once()
+        self.assertEqual(call_order,["authorization","credential"])
         execution=next(iter(self.store.outcomes.values()))
         self.assertEqual(execution.credential_authority_ref,'ACCOUNT_A')
         self.assertEqual(result['execution']['status'],'succeeded')
@@ -229,11 +246,41 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.store.decision=decision
         resolver=SimpleNamespace(resolve=AsyncMock(return_value=ResolvedSupplierCredential(
             "ACCOUNT_B",HF_ROUTE.supplier_id,HF_ROUTE.underlying_provider,"fake-secret-v2")))
-        self.service=ExecutionService(self.store,self.adapter,credential_resolver=resolver,admission=lambda route:None)
+        authorizer=SimpleNamespace(authorize=AsyncMock(return_value=DispatchAuthorization(
+            True,"authorized","ACCOUNT_A",HF_ROUTE.route_id,1,HF_ROUTE.supplier_id,
+            HF_ROUTE.underlying_provider)))
+        self.service=ExecutionService(self.store,self.adapter,credential_resolver=resolver,
+            economic_authorizer=authorizer,admission=lambda route:None)
         result=await self.service.submit('mapped',self.store.project.id,data())
         self.adapter.execute.assert_not_awaited()
         self.assertEqual(result['execution']['error_code'],'not_dispatched')
         self.assertIsNone(result['execution'].get('credential_authority_ref'))
+
+    async def test_processor_denial_never_resolves_credential(self):
+        authority_id=uuid4(); digest=b'z'*32
+        self.store.funding_authority={"funding_authority_id":authority_id,"authority_version":1,
+            "authority_digest":digest,"scope":"JOUS_GLOBAL","organization_id":None,
+            "supplier_id":HF_ROUTE.supplier_id,"route_id":HF_ROUTE.route_id,"route_version":1,
+            "credential_authority_ref":"ACCOUNT_A","cost_bearer":"JOUS_BORNE"}
+        self.store.decision=lambda task: {"task_id":task.id,"organization_id":task.organization_id,
+            "project_id":task.project_id,"actor_user_id":task.actor_user_id,
+            "dispatch_claim_id":task.dispatch_claim_id,"logical_model_id":task.logical_model_id,
+            "selected_route_id":HF_ROUTE.route_id,"selected_route_version":1,
+            "pricing_version_id":"price-v1","pricing_authority_id":"price-v1",
+            "pricing_route_id":HF_ROUTE.route_id,"pricing_route_version":1,
+            "pricing_status":"approved","pricing_is_revoked":False,
+            "funding_authority_id":authority_id,"funding_authority_version":1,
+            "funding_authority_digest":digest}
+        resolver=SimpleNamespace(resolve=AsyncMock())
+        denied=DispatchAuthorization(False,"authority_denied")
+        authorizer=SimpleNamespace(authorize=AsyncMock(return_value=denied))
+        self.service=ExecutionService(self.store,self.adapter,credential_resolver=resolver,
+            economic_authorizer=authorizer,admission=lambda route:None)
+        result=await self.service.submit('mapped',self.store.project.id,data())
+        authorizer.authorize.assert_awaited_once()
+        resolver.resolve.assert_not_awaited()
+        self.adapter.execute.assert_not_awaited()
+        self.assertEqual(result['execution']['error_code'],'not_dispatched')
 
     async def test_adapter_provenance_mismatch_does_not_persist_execution(self):
         from jous_supply.contracts import ResolvedSupplierCredential
@@ -253,9 +300,13 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.store.decision=decision
         resolver=SimpleNamespace(resolve=AsyncMock(return_value=ResolvedSupplierCredential(
             "ACCOUNT_A",HF_ROUTE.supplier_id,HF_ROUTE.underlying_provider,"fake-secret-v1")))
+        authorizer=SimpleNamespace(authorize=AsyncMock(return_value=DispatchAuthorization(
+            True,"authorized","ACCOUNT_A",HF_ROUTE.route_id,1,HF_ROUTE.supplier_id,
+            HF_ROUTE.underlying_provider)))
         self.adapter.execute.side_effect=None
         self.adapter.execute.return_value=Outcome('succeeded',response_text='mock',credential_authority_ref='ACCOUNT_B')
-        self.service=ExecutionService(self.store,self.adapter,credential_resolver=resolver,admission=lambda route:None)
+        self.service=ExecutionService(self.store,self.adapter,credential_resolver=resolver,
+            economic_authorizer=authorizer,admission=lambda route:None)
         with self.assertRaises(HTTPException):
             await self.service.submit('mapped',self.store.project.id,data())
         self.assertEqual(self.adapter.execute.await_count,1)

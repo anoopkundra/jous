@@ -3,7 +3,7 @@
 import os
 from collections.abc import Mapping
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, unquote
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
@@ -21,6 +21,7 @@ class Settings(BaseModel):
     api_host: str = Field(default="127.0.0.1", pattern=r"^[A-Za-z0-9.:-]{1,253}$")
     api_port: int = Field(default=8000, ge=1, le=65535)
     database_url: SecretStr | None = Field(default=None, repr=False)
+    economic_processor_database_url: SecretStr | None = Field(default=None, repr=False)
     database_timeout_seconds: float = Field(default=5.0, ge=0.1, le=30, allow_inf_nan=False)
     database_security_validation_timeout_seconds: float = Field(default=20.0, ge=0.1, le=30, allow_inf_nan=False)
     database_ca_file: str | None = Field(default=None, max_length=1024)
@@ -58,6 +59,18 @@ class Settings(BaseModel):
                 valid = False
             if not valid:
                 raise ValueError("JOUS_DATABASE_URL must be a PostgreSQL URL")
+        if self.economic_processor_database_url is not None:
+            try:
+                parsed = urlsplit(self.economic_processor_database_url.get_secret_value())
+                valid = (parsed.scheme in {"postgresql", "postgres"} and bool(parsed.hostname)
+                         and bool(parsed.path.strip("/")) and 1 <= (parsed.port or 5432) <= 65535
+                         and not parsed.query and not parsed.fragment
+                         and unquote(parsed.username or "").split(".", 1)[0] == "jous_economic_processor"
+                         and bool(parsed.password))
+            except ValueError:
+                valid = False
+            if not valid:
+                raise ValueError("JOUS_ECONOMIC_PROCESSOR_DATABASE_URL is invalid")
         return self
 
 
@@ -75,6 +88,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         "api_host": "JOUS_API_HOST",
         "api_port": "JOUS_API_PORT",
         "database_url": "JOUS_DATABASE_URL",
+        "economic_processor_database_url": "JOUS_ECONOMIC_PROCESSOR_DATABASE_URL",
         "database_timeout_seconds": "JOUS_DATABASE_TIMEOUT_SECONDS",
         "database_security_validation_timeout_seconds": "JOUS_DATABASE_SECURITY_VALIDATION_TIMEOUT_SECONDS",
         "database_ca_file": "JOUS_DATABASE_CA_FILE",
