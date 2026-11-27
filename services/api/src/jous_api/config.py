@@ -28,6 +28,8 @@ class Settings(BaseModel):
     openrouter_credential_authority_ref: str | None = Field(default=None, max_length=255, repr=False)
     vercel_ai_gateway_api_key: SecretStr | None = Field(default=None, repr=False)
     vercel_gateway_credential_authority_ref: str | None = Field(default=None, max_length=255, repr=False)
+    deepinfra_api_key: SecretStr | None = Field(default=None, repr=False)
+    deepinfra_credential_authority_ref: str | None = Field(default=None, max_length=255, repr=False)
     database_timeout_seconds: float = Field(default=5.0, ge=0.1, le=30, allow_inf_nan=False)
     database_security_validation_timeout_seconds: float = Field(default=20.0, ge=0.1, le=30, allow_inf_nan=False)
     database_ca_file: str | None = Field(default=None, max_length=1024)
@@ -118,6 +120,19 @@ class Settings(BaseModel):
                 raise ValueError("Vercel AI Gateway credential configuration is invalid")
         return self
 
+    @model_validator(mode="after")
+    def validate_deepinfra_credential(self):
+        if (self.deepinfra_api_key is None) != (self.deepinfra_credential_authority_ref is None):
+            raise ValueError("DeepInfra credential configuration is incomplete")
+        if self.deepinfra_api_key is not None:
+            token = self.deepinfra_api_key.get_secret_value()
+            if (not token or len(token) > 4096 or
+                    any(ord(char) < 33 or ord(char) > 126 for char in token) or
+                    not self.deepinfra_credential_authority_ref or
+                    not self.deepinfra_credential_authority_ref.strip()):
+                raise ValueError("DeepInfra credential configuration is invalid")
+        return self
+
 
 class MigrationSettings(Settings):
     """Explicit admin-only settings type; never produced by runtime loading."""
@@ -140,6 +155,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         "openrouter_credential_authority_ref": "JOUS_OPENROUTER_CREDENTIAL_AUTHORITY_REF",
         "vercel_ai_gateway_api_key": "JOUS_VERCEL_AI_GATEWAY_API_KEY",
         "vercel_gateway_credential_authority_ref": "JOUS_VERCEL_GATEWAY_CREDENTIAL_AUTHORITY_REF",
+        "deepinfra_api_key": "JOUS_DEEPINFRA_API_KEY",
+        "deepinfra_credential_authority_ref": "JOUS_DEEPINFRA_CREDENTIAL_AUTHORITY_REF",
         "database_timeout_seconds": "JOUS_DATABASE_TIMEOUT_SECONDS",
         "database_security_validation_timeout_seconds": "JOUS_DATABASE_SECURITY_VALIDATION_TIMEOUT_SECONDS",
         "database_ca_file": "JOUS_DATABASE_CA_FILE",

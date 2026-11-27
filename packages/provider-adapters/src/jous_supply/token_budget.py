@@ -13,6 +13,28 @@ MANIFEST_SHA256 = '6c0cd4149b4dc1adff8245807dcda3be8f8f6c15d22ca18dff6f8aec0dd50
 
 
 def count(system: str, user: str, *, root=ROOT, branch=BRANCH):
+    rendered, assets, manifest_bytes = _verified_render(system, user, root=root, branch=branch)
+    try:
+        tokenizer = Tokenizer.from_buffer(assets['tokenizer.json'])
+        n = len(tokenizer.encode(rendered, add_special_tokens=False).ids)
+        if n > 28467 or n + 1024 + 3277 > 32768: raise ValueError('Local token limit exceeded')
+        evidence = {'schema_version': 1, 'asset_revision': REVISION, 'asset_hashes': HASHES,
+                    'method': 'LOCAL_PROVISIONAL', 'template_branch': BRANCH,
+                    'input_token_upper_bound': n, 'context_capacity': 32768,
+                    'output_allowance': 1024, 'safety_margin': 3277,
+                    'hosted_authority_state': 'HOSTED_TOKEN_TEMPLATE_AUTHORITY_UNRESOLVED'}
+        return n, evidence, hashlib.sha256(manifest_bytes).digest()
+    except (OSError, KeyError, TypeError, json.JSONDecodeError):
+        raise ValueError('Tokenizer unavailable') from None
+
+
+def render_prompt(system: str, user: str, *, root=ROOT, branch=BRANCH) -> str:
+    """Return the exact deterministic local rendering, without asserting hosted compatibility."""
+    rendered, _, _ = _verified_render(system, user, root=root, branch=branch)
+    return rendered
+
+
+def _verified_render(system: str, user: str, *, root, branch):
     if branch != BRANCH: raise ValueError('Unsupported template branch')
     try:
         assets = {name: (root / name).read_bytes() for name in HASHES}
@@ -30,14 +52,6 @@ def count(system: str, user: str, *, root=ROOT, branch=BRANCH):
         rendered = ('<|im_start|>system\n' + system + '<|im_end|>\n'
                     '<|im_start|>user\n' + user + '<|im_end|>\n'
                     '<|im_start|>assistant\n<think>\n\n</think>\n\n')
-        tokenizer = Tokenizer.from_buffer(assets['tokenizer.json'])
-        n = len(tokenizer.encode(rendered, add_special_tokens=False).ids)
-        if n > 28467 or n + 1024 + 3277 > 32768: raise ValueError('Local token limit exceeded')
-        evidence = {'schema_version': 1, 'asset_revision': REVISION, 'asset_hashes': HASHES,
-                    'method': 'LOCAL_PROVISIONAL', 'template_branch': BRANCH,
-                    'input_token_upper_bound': n, 'context_capacity': 32768,
-                    'output_allowance': 1024, 'safety_margin': 3277,
-                    'hosted_authority_state': 'HOSTED_TOKEN_TEMPLATE_AUTHORITY_UNRESOLVED'}
-        return n, evidence, hashlib.sha256(manifest_bytes).digest()
+        return rendered, assets, manifest_bytes
     except (OSError, KeyError, TypeError, json.JSONDecodeError):
         raise ValueError('Tokenizer unavailable') from None

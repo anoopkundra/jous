@@ -11,9 +11,11 @@ from .economic_post_execution import EconomicPostExecutionProcessor
 from .hf_credential_resolver import HuggingFaceCredentialResolver
 from .openrouter_credential_resolver import OpenRouterCredentialResolver
 from .vercel_gateway_credential_resolver import VercelGatewayCredentialResolver
+from .deepinfra_credential_resolver import DeepInfraCredentialResolver
 from jous_supply.hugging_face import HuggingFaceAdapter
 from jous_supply.openrouter import OpenRouterAdapter, OPENROUTER_OFFLINE_ROUTE
 from jous_supply.vercel_gateway import VercelGatewayAdapter, VERCEL_GATEWAY_OFFLINE_ROUTE
+from jous_supply.deepinfra import DeepInfraAdapter, DEEPINFRA_DIRECT_OFFLINE_ROUTE
 from jous_supply.registry import HF_ROUTE
 from .supplier_dispatch import (AdapterRegistration, SupplierAdapterRegistry,
                                 CredentialResolverRegistration, SupplierCredentialResolverRegistry)
@@ -37,6 +39,10 @@ def create_product_app(settings=None):
         app.state.settings.vercel_ai_gateway_api_key,
         app.state.settings.vercel_gateway_credential_authority_ref,
     )
+    deepinfra_credential_resolver = DeepInfraCredentialResolver(
+        app.state.settings.deepinfra_api_key,
+        app.state.settings.deepinfra_credential_authority_ref,
+    )
     credential_resolvers = SupplierCredentialResolverRegistry((
         CredentialResolverRegistration(HF_ROUTE.supplier_id, HF_ROUTE.underlying_provider, hf_credential_resolver),
         CredentialResolverRegistration(OPENROUTER_OFFLINE_ROUTE.supplier_id,
@@ -45,6 +51,9 @@ def create_product_app(settings=None):
         CredentialResolverRegistration(VERCEL_GATEWAY_OFFLINE_ROUTE.supplier_id,
                                        VERCEL_GATEWAY_OFFLINE_ROUTE.underlying_provider,
                                        vercel_gateway_credential_resolver),
+        CredentialResolverRegistration(DEEPINFRA_DIRECT_OFFLINE_ROUTE.supplier_id,
+                                       DEEPINFRA_DIRECT_OFFLINE_ROUTE.underlying_provider,
+                                       deepinfra_credential_resolver),
     ))
     app.state.economic_dispatch_authorizer = authorizer
     app.state.economic_post_execution_processor = economic_processor
@@ -55,7 +64,9 @@ def create_product_app(settings=None):
         OPENROUTER_OFFLINE_ROUTE.route_id, OPENROUTER_OFFLINE_ROUTE.supplier_id,
         OPENROUTER_OFFLINE_ROUTE.underlying_provider, OpenRouterAdapter()), AdapterRegistration(
         VERCEL_GATEWAY_OFFLINE_ROUTE.route_id, VERCEL_GATEWAY_OFFLINE_ROUTE.supplier_id,
-        VERCEL_GATEWAY_OFFLINE_ROUTE.underlying_provider, VercelGatewayAdapter())))
+        VERCEL_GATEWAY_OFFLINE_ROUTE.underlying_provider, VercelGatewayAdapter()), AdapterRegistration(
+        DEEPINFRA_DIRECT_OFFLINE_ROUTE.route_id, DEEPINFRA_DIRECT_OFFLINE_ROUTE.supplier_id,
+        DEEPINFRA_DIRECT_OFFLINE_ROUTE.underlying_provider, DeepInfraAdapter())))
     app.state.task_execution = ExecutionService(SQLTaskStore(app.state.database),
                                                 adapter_registry=adapters,
                                                 credential_resolver=credential_resolvers,

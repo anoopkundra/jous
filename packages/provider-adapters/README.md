@@ -49,9 +49,23 @@ identity, so it remains unavailable in the normalized outcome; a later
 generation lookup can supply provider and cost evidence. Lookup and monetary
 cost are not part of normal execution or Jous economic authority.
 
+DeepInfra Direct has a separate closed Qwen3-32B Native raw-prompt fixture.
+Its adapter sends the deterministic local rendering as Native `input`; the
+Native API does not apply a chat template. The fixture is not in the production
+route catalog. Local rendering/counting remains provisional because the
+DeepInfra serving tokenizer identity is not confirmed, so pre-dispatch token
+authority is conditional and normal route selection remains fail-closed.
+
 Use only hash-checked packaged assets under `model_assets/qwen3_32b`.
 `Tokenizer.from_pretrained` and runtime Hub downloads are prohibited. The local
 count is `LOCAL_PROVISIONAL`; it does not establish hosted-template equivalence.
+
+DeepInfra Direct has a separate closed Qwen3-32B Native raw-prompt fixture.
+Its adapter sends the deterministic local rendering as Native `input`; the
+Native API does not apply a chat template. The fixture is not in the production
+route catalog. Local rendering/counting remains provisional because the
+DeepInfra serving tokenizer identity is not confirmed, so pre-dispatch token
+authority is conditional and normal route selection remains fail-closed.
 
 Package/dependency and build evidence live in `docs/DEPENDENCIES.md` and
 `docs/build-journey/V1.2-task-context-execution.md` at the repository root.
