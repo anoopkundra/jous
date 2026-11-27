@@ -19,6 +19,7 @@ from .config import Settings
 from .economic_dispatch_authorization import _ROLE_AUTHORITY_SQL
 from .economic_ledger_posting import post_economic_receipt
 from .economic_receipts import derive_and_persist_economic_receipt
+from .project_economics import CURRENT_PROJECT_RECEIPTS_SQL
 
 
 MAX_RECOVERY_PAGE = 100
@@ -144,6 +145,39 @@ class EconomicPostExecutionProcessor:
         except Exception:
             # Keep connection, SQL and row details inside the processor boundary.
             return EconomicProcessingResult("unavailable")
+
+    async def read_project_economics(
+        self, organization_id: UUID, project_id: UUID, usage_event_ids: list[UUID],
+    ) -> list[dict[str, Any]] | None:
+        """Read only current scoped receipts; ``None`` means processor unavailable."""
+        if (not isinstance(organization_id, UUID) or not isinstance(project_id, UUID)
+                or not isinstance(usage_event_ids, list)
+                or any(not isinstance(value, UUID) for value in usage_event_ids)
+                or self._sessions is None):
+            return None
+        if not usage_event_ids:
+            return []
+        try:
+            async with asyncio.timeout(self._timeout):
+                if not await self._processor_available():
+                    return None
+                async with self._sessions() as session:
+                    rows = (await session.execute(CURRENT_PROJECT_RECEIPTS_SQL, {
+                        "organization_id": organization_id,
+                        "project_id": project_id,
+                        "usage_event_ids": usage_event_ids,
+                    })).mappings().all()
+                    # Only the receipt evidence consumed by the customer mapper
+                    # crosses this processor boundary; no raw table rows/fields.
+                    return [{
+                        "usage_event_id": row["usage_event_id"],
+                        "assessment_status": row["assessment_status"],
+                        "computed_usage_cost_usd": row["computed_usage_cost_usd"],
+                        "cost_bearer": row["cost_bearer"],
+                    } for row in rows]
+        except Exception:
+            # Keep SQL, connection, and raw row details inside processor authority.
+            return None
 
     async def recover(
         self, *, limit: int = 25, after: UUID | None = None,

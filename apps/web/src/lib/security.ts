@@ -12,7 +12,7 @@ export function unsafeRequestAllowed(request: Request) {
 }
 export function allowedRoute(path: string[], method: string) {
   const joined = path.join("/");
-  return (method === "GET" && (joined === "me" || joined === "projects" || /^projects\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(joined))) || (method === "POST" && joined === "projects");
+  return (method === "GET" && (joined === "me" || joined === "projects" || /^projects\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(joined) || /^projects\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/economics$/.test(joined))) || (method === "POST" && joined === "projects");
 }
 export async function limitedBytes(body: ReadableStream<Uint8Array> | null, limit: number) {
   if (!body) return new Uint8Array();

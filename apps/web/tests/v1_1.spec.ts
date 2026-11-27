@@ -20,6 +20,8 @@ let authRequests: string[] = [];
 let abortedAuth = 0;
 let auth: http.Server; let api: http.Server; let web: ChildProcess;
 let projects: { id: string; name: string; description: string | null; status: string; created_at: string; updated_at: string }[] = [];
+type EconomicsFixture = { project_id: string; task_count: number; execution_count: number; usage_status: 'AVAILABLE' | 'PARTIAL' | 'UNAVAILABLE'; usage_event_count: number; input_tokens: number | null; output_tokens: number | null; total_tokens: number | null; economic_status: 'NO_EXECUTION' | 'NO_EVIDENCE' | 'INCOMPLETE' | 'UNAVAILABLE' | 'MISSING_PRICING' | 'COMPUTED' | 'PARTIAL'; computed_cost_usd: string | null; cost_bearer: 'JOUS_BORNE' | 'CUSTOMER_DIRECT' | null; receipt_count: number; executed_supply: { logical_model_id: string; supplier_id: string; underlying_provider: string; reported_provider_id: string | null; route_id: string | null; execution_count: number }[] };
+let economics: EconomicsFixture;
 let observations: { method: string; url: string; headers: http.IncomingHttpHeaders; body: string }[] = [];
 function token(kid = "offline-v1-1-stable", expired = false) {
   const now = Math.floor(Date.now() / 1000);
@@ -59,6 +61,7 @@ test.beforeAll(async () => {
     if (!req.headers.authorization?.startsWith("Bearer ey")) return json(res, 401, {});
     if (rejectIdentity) return json(res, 401, { error: { message: "internal_fixture_unmapped_disabled" } });
     const taskBase = "/api/projects/" + projectId + "/tasks";
+    if (req.url === "/api/projects/" + projectId + "/economics" && req.method === "GET") return json(res, 200, economics);
     if (req.url === taskBase + "/options") return json(res, 200, { routes: [{ route_id: "offline-fixture", logical_model_id: "offline-fixture", real_execution_eligible: false }], execution_available: false });
     if (req.url === taskBase && req.method === "GET") return json(res, 200, { tasks: [], next_cursor: null });
     if (req.url === "/api/me") return json(res, 200, { user_id: uid, organization: { id: org, name: "First organization" } });
@@ -104,6 +107,7 @@ test.afterAll(async () => {
   await Promise.all([auth, api].filter(Boolean).map((s) => new Promise<void>((resolve) => { s.close(() => resolve()); s.closeAllConnections(); })));
 });
 test.beforeEach(async ({ page }) => { projects = []; observations = []; rejectIdentity = false; stalledAuth = ""; authRequests = []; abortedAuth = 0;
+  economics = { project_id: projectId, task_count: 0, execution_count: 0, usage_status: 'UNAVAILABLE', usage_event_count: 0, input_tokens: null, output_tokens: null, total_tokens: null, economic_status: 'NO_EXECUTION', computed_cost_usd: null, cost_bearer: null, receipt_count: 0, executed_supply: [] };
   await page.route("**/*", (route) => { const u = new URL(route.request().url()); return ["127.0.0.1", "localhost"].includes(u.hostname) ? route.continue() : route.abort(); }); });
 async function login(page: Page) { await page.goto("/login"); await page.getByLabel("Email address").fill("first@example.test"); await page.getByLabel("Password", { exact: true }).fill("offline-fixture-only"); await page.getByRole("button", { name: "Sign in", exact: true }).click(); await expect(page).toHaveURL(/\/projects$/); }
 
@@ -118,6 +122,9 @@ test("sign in, create My First Project, reopen workspace and sign out", async ({
   await expect(page).toHaveURL(new RegExp(projectId), { timeout: 15000 }); await expect(page.getByRole("heading", { name: "My First Project", exact: true })).toBeVisible();
   await expect(page.getByText("Execution is not enabled")).toBeVisible();
   await expect(page.getByText("Supplier admission is still pending. No task will be dispatched.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Economic evidence" })).toBeVisible();
+  await expect(page.getByText("No execution yet")).toBeVisible();
+  await expect(page.getByText(/\$0/)).toHaveCount(0);
   await expect(page.getByRole("alert").filter({ hasText: "Tasks are unavailable. Your project is still saved." })).toHaveCount(0);
   expect(observations.some((request) => request.url.endsWith("/tasks/options"))).toBe(true);
   expect(observations.some((request) => request.url.endsWith("/tasks"))).toBe(true);
@@ -128,6 +135,7 @@ test("sign in, create My First Project, reopen workspace and sign out", async ({
 test("restricted API paths, methods and missing identity deny", async ({ request }) => {
   expect((await request.get("/api/me")).status()).toBe(401);
   expect((await request.get("/api/admin")).status()).toBe(404);
+  expect((await request.get("/api/projects/" + projectId + "/economics")).status()).toBe(401);
   expect((await request.post("/api/me", { data: {} })).status()).toBe(404);
   expect((await request.delete("/api/projects")).status()).toBe(405);
   expect(observations).toHaveLength(0);
@@ -157,6 +165,44 @@ test("responsive workspace shell has no fake economics", async ({ page }) => {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await expect(page.getByPlaceholder("Task execution will be available when an eligible AI route is active.")).toBeDisabled();
   await expect(page.getByText(/\$0|Savings:|Rewards:/)).toHaveCount(0);
+});
+
+test("partial project evidence stays partial and has no computed amount", async ({ page }) => {
+  economics = { project_id: projectId, task_count: 2, execution_count: 2, usage_status: 'PARTIAL', usage_event_count: 2, input_tokens: 41, output_tokens: null, total_tokens: null, economic_status: 'INCOMPLETE', computed_cost_usd: null, cost_bearer: null, receipt_count: 1, executed_supply: [{ logical_model_id: 'jous.text.general.v1', supplier_id: 'supplier-one', underlying_provider: 'provider-one', reported_provider_id: null, route_id: 'route-one', execution_count: 2 }] };
+  await login(page); await page.getByLabel("Project name").fill("My First Project"); await page.getByRole("button", { name: "Create project", exact: true }).click();
+  await expect(page.getByText("Usage partial")).toBeVisible();
+  await expect(page.getByText("Economic evidence incomplete")).toBeVisible();
+  await expect(page.getByText("41", { exact: true })).toBeVisible();
+  await expect(page.getByText("Computed from available usage")).toHaveCount(0);
+  await expect(page.getByText(/Savings|Rewards|Reconciled cost|Customer price/)).toHaveCount(0);
+  await expect(page.getByText(/\$0/)).toHaveCount(0);
+});
+
+test("execution without usage evidence shows unavailable evidence, not zero", async ({ page }) => {
+  economics = { project_id: projectId, task_count: 1, execution_count: 1, usage_status: 'UNAVAILABLE', usage_event_count: 0, input_tokens: null, output_tokens: null, total_tokens: null, economic_status: 'NO_EVIDENCE', computed_cost_usd: null, cost_bearer: null, receipt_count: 0, executed_supply: [] };
+  await login(page); await page.getByLabel("Project name").fill("My First Project"); await page.getByRole("button", { name: "Create project", exact: true }).click();
+  await expect(page.getByText("Usage unavailable")).toBeVisible();
+  await expect(page.getByText("No economic evidence")).toBeVisible();
+  await expect(page.getByText(/\$0|Savings|Rewards|Reconciled cost|Customer price/)).toHaveCount(0);
+});
+
+test("usage without a computed receipt shows tokens but no dollar amount", async ({ page }) => {
+  economics = { project_id: projectId, task_count: 1, execution_count: 1, usage_status: 'AVAILABLE', usage_event_count: 1, input_tokens: 10, output_tokens: 4, total_tokens: 14, economic_status: 'NO_EVIDENCE', computed_cost_usd: null, cost_bearer: null, receipt_count: 0, executed_supply: [{ logical_model_id: 'jous.text.general.v1', supplier_id: 'supplier-one', underlying_provider: 'provider-one', reported_provider_id: null, route_id: 'route-one', execution_count: 1 }] };
+  await login(page); await page.getByLabel("Project name").fill("My First Project"); await page.getByRole("button", { name: "Create project", exact: true }).click();
+  await expect(page.getByText("Usage complete")).toBeVisible();
+  await expect(page.getByText("Input tokens")).toBeVisible();
+  await expect(page.getByText("No economic evidence")).toBeVisible();
+  await expect(page.getByText(/\$0|Savings|Rewards|Reconciled cost|Customer price/)).toHaveCount(0);
+});
+
+test("complete computed project evidence shows provenance and executed supply only", async ({ page }) => {
+  economics = { project_id: projectId, task_count: 1, execution_count: 1, usage_status: 'AVAILABLE', usage_event_count: 1, input_tokens: 10, output_tokens: 2, total_tokens: 12, economic_status: 'COMPUTED', computed_cost_usd: '0.000012', cost_bearer: 'JOUS_BORNE', receipt_count: 1, executed_supply: [{ logical_model_id: 'jous.text.general.v1', supplier_id: 'supplier-one', underlying_provider: 'provider-one', reported_provider_id: null, route_id: 'route-one', execution_count: 1 }] };
+  await login(page); await page.getByLabel("Project name").fill("My First Project"); await page.getByRole("button", { name: "Create project", exact: true }).click();
+  await expect(page.getByText("$0.000012", { exact: true })).toBeVisible();
+  await expect(page.getByText("this is not a provider invoice amount.")).toBeVisible();
+  await expect(page.getByText("jous.text.general.v1")).toBeVisible();
+  await expect(page.getByText("supplier-one", { exact: false })).toBeVisible();
+  await expect(page.getByText(/Savings|Rewards|Reconciled cost|Customer price|Provider-reported cost/)).toHaveCount(0);
 });
 
 async function fixtureSession(page: Page, expired = false, kid = "offline-v1-1-stable") {

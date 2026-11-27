@@ -1,5 +1,6 @@
 """Product HTTP boundary tests with deterministic identity and persistence doubles."""
 from datetime import datetime, timezone
+from decimal import Decimal
 import json
 from types import SimpleNamespace
 import unittest
@@ -53,11 +54,27 @@ class ProductApiTests(unittest.IsolatedAsyncioTestCase):
         self.projects = AsyncMock()
         self.projects.me.return_value = {"user_id": self.user, "organization": {"id": self.org, "name": "My organization"}}
         now = datetime.now(timezone.utc)
-        self.project = dict(id=self.project_id, name="My First Project", description=None, status="active", created_at=now, updated_at=now)
+        self.project = dict(id=self.project_id, organization_id=self.org, name="My First Project", description=None, status="active", created_at=now, updated_at=now)
         self.projects.create.return_value = self.project
         self.projects.read.return_value = self.project
         self.projects.list.return_value = {"projects": [self.project], "next_cursor": None}
         self.app.dependency_overrides[service] = lambda: self.projects
+        self.usage_id = uuid4()
+        self.source_rows = [{
+            "task_id": uuid4(), "execution_id": uuid4(), "execution_status": "succeeded",
+            "usage_event_id": self.usage_id, "usage_status": "AVAILABLE",
+            "input_tokens": 12, "output_tokens": 4, "total_tokens": 16,
+            "logical_model_id": "jous.text.general.v1", "supplier_id": "supplier",
+            "underlying_provider": "provider", "reported_provider_id": None, "route_id": "route",
+        }]
+        self.projects.session = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(
+            mappings=lambda: SimpleNamespace(all=lambda: self.source_rows))))
+        self.processor = AsyncMock()
+        self.processor.read_project_economics.return_value = [{
+            "usage_event_id": self.usage_id, "assessment_status": "COMPUTED",
+            "computed_usage_cost_usd": Decimal("0.000012"), "cost_bearer": "JOUS_BORNE",
+        }]
+        self.app.state.economic_post_execution_processor = self.processor
 
     async def test_valid_mapped_identity(self):
         status, value, headers = await call(self.app)
@@ -102,3 +119,32 @@ class ProductApiTests(unittest.IsolatedAsyncioTestCase):
         values = [(await call(self.app, "/api/projects/" + str(uuid4())))[:2] for _ in range(2)]
         self.assertEqual(values[0][0], 404)
         self.assertEqual(values[0][1]["error"], values[1][1]["error"])
+
+    async def test_project_economics_uses_authorized_server_scope_and_strict_dto(self):
+        self.projects.read.return_value = SimpleNamespace(id=self.project_id, organization_id=self.org)
+        status, value, _ = await call(self.app, f"/api/projects/{self.project_id}/economics",
+                                      headers=[(b"x-organization-id", str(uuid4()).encode())])
+        self.assertEqual(status, 200)
+        self.processor.read_project_economics.assert_awaited_once_with(self.org, self.project_id, [self.usage_id])
+        self.assertEqual(value["computed_cost_usd"], "0.000012")
+        self.assertNotIn("credential_authority_ref", value)
+        self.assertNotIn("pricing_snapshot_canonical", value)
+        self.assertNotIn("funding_authority_digest", value)
+        sql, params = self.projects.session.execute.await_args.args
+        self.assertEqual(params, {"organization_id": self.org, "project_id": self.project_id})
+        self.assertIn("t.organization_id=:organization_id AND t.project_id=:project_id", str(sql))
+
+    async def test_unauthorized_or_cross_tenant_economics_never_reaches_processor(self):
+        self.projects.read.side_effect = AccessDenied()
+        status, value, _ = await call(self.app, f"/api/projects/{self.project_id}/economics")
+        self.assertEqual(status, 404)
+        self.assertEqual(value["error"]["code"], "resource_unavailable")
+        self.processor.read_project_economics.assert_not_awaited()
+        self.projects.session.execute.assert_not_awaited()
+
+    async def test_client_cannot_select_economic_tenant_or_add_query_parameters(self):
+        status, _, _ = await call(self.app, f"/api/projects/{self.project_id}/economics",
+                                  query="organization_id=" + str(uuid4()))
+        self.assertEqual(status, 422)
+        self.projects.read.assert_not_awaited()
+        self.processor.read_project_economics.assert_not_awaited()

@@ -1,4 +1,5 @@
 import { TaskWorkspace } from "@/components/task-workspace";
+import { ProjectEconomics } from "@/components/project-economics";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { readApi, ApiError, type Project } from "@/lib/api";
@@ -27,6 +28,7 @@ export default async function Workspace({ params }: { params: Promise<{ projectI
         </div>
         <span className="section-kicker rounded-full border border-slate-200 bg-white px-3 py-1.5">Project</span>
       </section>
+      <ProjectEconomics projectId={project.id} />
       <TaskWorkspace projectId={project.id} />
     </div>
   </AppShell>;
