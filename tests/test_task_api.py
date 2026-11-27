@@ -11,10 +11,12 @@ from jous_api.task_api import SubmitTask
 from jous_api.task_service import SubmissionResult
 from jous_api.hf_credential_resolver import HuggingFaceCredentialResolver
 from jous_api.openrouter_credential_resolver import OpenRouterCredentialResolver
+from jous_api.vercel_gateway_credential_resolver import VercelGatewayCredentialResolver
 from jous_api.supplier_dispatch import SupplierCredentialResolverRegistry
 from jous_supply.contracts import RouteUnavailable
 from jous_supply.hugging_face import HuggingFaceAdapter
 from jous_supply.openrouter import OpenRouterAdapter, OPENROUTER_OFFLINE_ROUTE
+from jous_supply.vercel_gateway import VercelGatewayAdapter, VERCEL_GATEWAY_OFFLINE_ROUTE
 from jous_supply.registry import HF_ROUTE
 
 
@@ -45,8 +47,13 @@ class TaskApiTests(unittest.IsolatedAsyncioTestCase):
             (OPENROUTER_OFFLINE_ROUTE.supplier_id, OPENROUTER_OFFLINE_ROUTE.underlying_provider)],
             OpenRouterCredentialResolver)
         self.assertIsInstance(service.adapter_registry.resolve(OPENROUTER_OFFLINE_ROUTE), OpenRouterAdapter)
+        self.assertIsInstance(app.state.supplier_credential_resolver._resolvers[
+            (VERCEL_GATEWAY_OFFLINE_ROUTE.supplier_id, VERCEL_GATEWAY_OFFLINE_ROUTE.underlying_provider)],
+            VercelGatewayCredentialResolver)
+        self.assertIsInstance(service.adapter_registry.resolve(VERCEL_GATEWAY_OFFLINE_ROUTE), VercelGatewayAdapter)
         self.assertFalse(HF_ROUTE.real_execution_eligible)
         self.assertFalse(OPENROUTER_OFFLINE_ROUTE.real_execution_eligible)
+        self.assertFalse(VERCEL_GATEWAY_OFFLINE_ROUTE.real_execution_eligible)
         with self.assertRaises(RouteUnavailable):service.admission(HF_ROUTE)
     async def test_authentication_and_unavailable_options(self):
         for token in (None,'invalid','expired'):
@@ -55,12 +62,16 @@ class TaskApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await call(self.app,self.base+'/options',token=token))[0],403)
         status,value,_=await call(self.app,self.base+'/options')
         self.assertEqual(status,200);self.assertFalse(value['execution_available'])
+        self.assertEqual([route['route_id'] for route in value['routes']], [HF_ROUTE.route_id])
+        self.assertNotIn(VERCEL_GATEWAY_OFFLINE_ROUTE.route_id,
+                         [route['route_id'] for route in value['routes']])
         self.assertFalse(value['routes'][0]['real_execution_eligible'])
     async def test_bounded_body_unknown_fields_and_spoofing(self):
         for extra in ({'organization_id':str(uuid4())},{'actor_user_id':str(uuid4())},
                       {'endpoint':'https://evil.invalid'},{'real_execution_eligible':True},
                       {'credential':'hf_client_supplied_secret'},
-                      {'openrouter_api_key':'client_supplied_secret'}):
+                      {'openrouter_api_key':'client_supplied_secret'},
+                      {'vercel_ai_gateway_api_key':'client_supplied_secret'}):
             self.assertEqual((await call(self.app,self.base,'POST',body={**self.body,**extra}))[0],422)
         for value in ['', 'é'*4097]:
             self.assertEqual((await call(self.app,self.base,'POST',body={**self.body,'prompt':value}))[0],422)

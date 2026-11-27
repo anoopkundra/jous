@@ -30,10 +30,24 @@ route identity; the OpenRouter adapter similarly accepts only its resolved
 credential and a separate offline-only Gemma/DeepInfra route fixture. That
 fixture is deliberately absent from the production route catalog and cannot be
 selected by route evaluation. OpenRouter requests use a single-provider
-allowlist and disable provider fallback. Both adapters are non-streaming with
+allowlist and disable provider fallback. All adapters are non-streaming with
 no application retry/fallback. Only normalized allowlisted execution evidence
 leaves the adapter; supplier-reported monetary cost is not added to the
 supplier-neutral outcome or Jous economics.
+
+The Vercel AI Gateway adapter is registered through the same adapter and
+credential registries, using a DeepSeek V4.1 Flash / DeepSeek provider fixture
+that is also deliberately absent from the production route catalog. Its
+OpenAI-compatible Chat Completions request sends
+`providerOptions.gateway.only` with exactly one provider slug; it does not use
+provider ordering, Vercel Auto, or model fallbacks. The fixture is transport
+coverage only and has no approved pricing or funding authority, so it is not
+admission-ready or executable through normal product selection. The completion
+ID is preserved as the Vercel generation correlation ID for future operator
+reconciliation. The documented normal response does not expose final provider
+identity, so it remains unavailable in the normalized outcome; a later
+generation lookup can supply provider and cost evidence. Lookup and monetary
+cost are not part of normal execution or Jous economic authority.
 
 Use only hash-checked packaged assets under `model_assets/qwen3_32b`.
 `Tokenizer.from_pretrained` and runtime Hub downloads are prohibited. The local
