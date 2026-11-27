@@ -411,8 +411,10 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(received,credential)
             return Outcome('succeeded',response_text='mock',credential_authority_ref=received.credential_authority_ref)
         self.adapter.execute.side_effect=dispatch
+        logged=[]
+        logger=SimpleNamespace(warning=lambda *args,**kwargs:logged.append((args,kwargs)))
         self.service=ExecutionService(self.store,self.adapter,credential_resolver=resolver,
-            economic_authorizer=authorizer,admission=lambda route:None)
+            economic_authorizer=authorizer,admission=lambda route:None,logger=logger)
         result=await self.service.submit('mapped',self.store.project.id,data())
         self.adapter.execute.assert_awaited_once()
         self.assertEqual(resolver.resolve.await_count,1)
@@ -421,6 +423,10 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         execution=next(iter(self.store.outcomes.values()))
         self.assertEqual(execution.credential_authority_ref,'ACCOUNT_A')
         self.assertEqual(result['execution']['status'],'succeeded')
+        self.assertNotIn(credential.secret,repr(self.store.rows))
+        self.assertNotIn(credential.secret,repr(self.store.outcomes))
+        self.assertNotIn(credential.secret,repr(result))
+        self.assertNotIn(credential.secret,repr(logged))
 
     async def test_funding_resolver_mismatch_fails_before_adapter(self):
         from jous_supply.contracts import ResolvedSupplierCredential

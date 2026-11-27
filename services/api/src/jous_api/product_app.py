@@ -8,6 +8,7 @@ from .task_service import SQLTaskStore
 from .execution_service import ExecutionService
 from .economic_dispatch_authorization import EconomicDispatchAuthorizer
 from .economic_post_execution import EconomicPostExecutionProcessor
+from .hf_credential_resolver import HuggingFaceCredentialResolver
 from jous_supply.hugging_face import HuggingFaceAdapter
 from jous_supply.registry import HF_ROUTE
 from .supplier_dispatch import AdapterRegistration, SupplierAdapterRegistry
@@ -19,13 +20,19 @@ def create_product_app(settings=None):
     app.include_router(task_router)
     authorizer = EconomicDispatchAuthorizer(app.state.settings)
     economic_processor = EconomicPostExecutionProcessor(app.state.settings)
+    credential_resolver = HuggingFaceCredentialResolver(
+        app.state.settings.hf_inference_token,
+        app.state.settings.hf_credential_authority_ref,
+    )
     app.state.economic_dispatch_authorizer = authorizer
     app.state.economic_post_execution_processor = economic_processor
+    app.state.supplier_credential_resolver = credential_resolver
     adapters = SupplierAdapterRegistry((AdapterRegistration(
         HF_ROUTE.route_id, HF_ROUTE.supplier_id, HF_ROUTE.underlying_provider,
         HuggingFaceAdapter()),))
     app.state.task_execution = ExecutionService(SQLTaskStore(app.state.database),
                                                 adapter_registry=adapters,
+                                                credential_resolver=credential_resolver,
                                                 economic_authorizer=authorizer,
                                                 economic_processor=economic_processor,
                                                 logger=app.state.logger)

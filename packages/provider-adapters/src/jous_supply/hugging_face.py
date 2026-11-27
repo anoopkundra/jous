@@ -1,26 +1,32 @@
-"""Non-streaming HF wire implementation; live execution is admission-blocked."""
+"""Authenticated HF wire transport; Jous admission remains independently closed."""
 import asyncio
 import json
+from dataclasses import replace
 from datetime import datetime, timezone
 import httpx
-from .contracts import ExecutionRequest, Outcome, USAGE_KEYS
-from .registry import HF_ROUTE, require_real_eligibility
+from .contracts import ExecutionRequest, Outcome, ResolvedSupplierCredential
+from .registry import HF_ROUTE
 
 DESTINATION = 'https://router.huggingface.co/v1/chat/completions'
 
 
 class HuggingFaceAdapter:
     async def execute(self, request: ExecutionRequest, credential=None):
-        # No credential lookup or socket can occur before this mandatory gate.
-        require_real_eligibility(HF_ROUTE)
+        """Perform one pinned HF request; Jous admission runs before this seam."""
+        if not _valid_route_request(request) or not _valid_credential(request, credential):
+            return Outcome('known_error', error_code='not_dispatched')
+        return await self._exchange(request, credential, transport=None)
 
-    async def exercise_offline(self, request: ExecutionRequest, transport: httpx.MockTransport):
-        """Explicit non-operational seam: accepts only in-memory HTTPX transport."""
+    async def exercise_offline(self, request: ExecutionRequest, transport: httpx.MockTransport,
+                               credential: ResolvedSupplierCredential | None = None):
+        """Exercise only an in-memory transport; never opens provider sockets."""
         if type(transport) is not httpx.MockTransport:
             raise ValueError('In-memory transport required')
-        return await self._exchange(request, transport)
+        if not _valid_route_request(request) or not _valid_credential(request, credential):
+            return Outcome('known_error', error_code='not_dispatched')
+        return await self._exchange(request, credential, transport)
 
-    async def _exchange(self, request, transport):
+    async def _exchange(self, request, credential, transport):
         started = datetime.now(timezone.utc)
         remaining = (request.deadline - started).total_seconds()
         if remaining <= 0 or not 1 <= request.max_tokens <= 1024:
@@ -30,7 +36,9 @@ class HuggingFaceAdapter:
                 async with httpx.AsyncClient(transport=transport, verify=True, trust_env=False,
                     follow_redirects=False, http2=False, timeout=min(remaining, 20),
                     limits=httpx.Limits(max_connections=2, max_keepalive_connections=0)) as client:
-                    async with client.stream('POST', DESTINATION, headers={'Content-Type': 'application/json','Accept-Encoding':'identity'},
+                    async with client.stream('POST', DESTINATION, headers={
+                        'Authorization': f'Bearer {credential.secret}',
+                        'Content-Type': 'application/json', 'Accept-Encoding': 'identity'},
                         json={'model': HF_ROUTE.supplier_native_model_id,
                               'messages': [{'role': 'system', 'content': request.system},
                                            {'role': 'user', 'content': request.user}],
@@ -39,21 +47,49 @@ class HuggingFaceAdapter:
                         received = datetime.now(timezone.utc)
                         stamp = {'request_started_at': started, 'response_received_at': received}
                         if response.headers.get('content-encoding','identity') != 'identity':
-                            return Outcome('known_error', error_code='malformed_response', **stamp)
+                            return _with_credential(Outcome('known_error', error_code='malformed_response', **stamp), credential)
                         if response.status_code == 429:
-                            return Outcome('known_error', error_code='rate_limited', **stamp)
+                            return _with_credential(Outcome('known_error', error_code='rate_limited', **stamp), credential)
                         if response.status_code != 200:
-                            return Outcome('known_error', error_code='supplier_rejected', **stamp)
+                            return _with_credential(Outcome('known_error', error_code='supplier_rejected', **stamp), credential)
                         raw = bytearray()
                         async for chunk in response.aiter_bytes(chunk_size=65536):
                             if len(raw) + len(chunk) > 1048576:
-                                return Outcome('known_error', error_code='response_too_large', **stamp)
+                                return _with_credential(Outcome('known_error', error_code='response_too_large', **stamp), credential)
                             raw.extend(chunk)
-                        return normalize(bytes(raw), started, datetime.now(timezone.utc))
+                        return _with_credential(
+                            normalize(bytes(raw), started, datetime.now(timezone.utc)), credential)
         except (TimeoutError, httpx.TimeoutException):
-            return Outcome('unknown', error_code='provider_timeout', request_started_at=started)
+            return Outcome('unknown', error_code='provider_timeout', request_started_at=started,
+                           credential_authority_ref=credential.credential_authority_ref)
         except httpx.HTTPError:
-            return Outcome('unknown', error_code='transport_ambiguous', request_started_at=started)
+            return Outcome('unknown', error_code='transport_ambiguous', request_started_at=started,
+                           credential_authority_ref=credential.credential_authority_ref)
+
+
+def _valid_route_request(request):
+    return (isinstance(request, ExecutionRequest) and
+            request.route_id == HF_ROUTE.route_id and
+            request.supplier_id == HF_ROUTE.supplier_id and
+            request.supplier_native_model_id == HF_ROUTE.supplier_native_model_id and
+            request.underlying_provider == HF_ROUTE.underlying_provider)
+
+
+def _valid_credential(request, credential):
+    if not _valid_route_request(request) or not isinstance(credential, ResolvedSupplierCredential):
+        return False
+    secret = credential.secret
+    return (credential.supplier_id == HF_ROUTE.supplier_id and
+            credential.underlying_provider == HF_ROUTE.underlying_provider and
+            bool(credential.credential_authority_ref.strip()) and
+            bool(secret) and len(secret) <= 4096 and
+            all(32 < ord(char) < 127 for char in secret))
+
+
+def _with_credential(outcome, credential):
+    if outcome.error_code == 'not_dispatched':
+        return outcome
+    return replace(outcome, credential_authority_ref=credential.credential_authority_ref)
 
 
 def normalize(raw, started, received):
@@ -83,7 +119,7 @@ def normalize(raw, started, received):
         if model is not None and model not in ('Qwen/Qwen3-32B', HF_ROUTE.supplier_native_model_id):
             return Outcome('known_error', error_code='metadata_inconsistent', **stamp)
         provider = identifier(body.get('provider'))
-        if provider is not None and provider != HF_ROUTE.underlying_provider:
+        if provider is not None and provider.casefold() != HF_ROUTE.underlying_provider.casefold():
             return Outcome('known_error', error_code='metadata_inconsistent', **stamp)
         usage = {}
         supplied = body.get('usage')

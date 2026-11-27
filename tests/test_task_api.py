@@ -9,6 +9,10 @@ from jous_api.identity import AccessDenied,VerifiedPrincipal
 from jous_api.product_app import create_product_app
 from jous_api.task_api import SubmitTask
 from jous_api.task_service import SubmissionResult
+from jous_api.hf_credential_resolver import HuggingFaceCredentialResolver
+from jous_supply.contracts import RouteUnavailable
+from jous_supply.hugging_face import HuggingFaceAdapter
+from jous_supply.registry import HF_ROUTE
 
 
 class TaskApiTests(unittest.IsolatedAsyncioTestCase):
@@ -26,6 +30,13 @@ class TaskApiTests(unittest.IsolatedAsyncioTestCase):
             page=AsyncMock(return_value={'tasks':[],'next_cursor':None}),read=AsyncMock(return_value={'id':str(uuid4())}))
         self.app.state.task_execution=self.service
         self.body={'prompt':'Task','logical_model_id':'jous.text.general.v1','route_id':'hf-qwen3-32b-deepinfra-v1','client_request_id':str(uuid4())}
+    async def test_product_composition_registers_pinned_hf_but_keeps_admission_closed(self):
+        app=create_product_app(Settings(environment='test'))
+        service=app.state.task_execution
+        self.assertIsInstance(service.adapter_registry.resolve(HF_ROUTE),HuggingFaceAdapter)
+        self.assertIsInstance(service.credential_resolver,HuggingFaceCredentialResolver)
+        self.assertFalse(HF_ROUTE.real_execution_eligible)
+        with self.assertRaises(RouteUnavailable):service.admission(HF_ROUTE)
     async def test_authentication_and_unavailable_options(self):
         for token in (None,'invalid','expired'):
             self.assertEqual((await call(self.app,self.base+'/options',token=token))[0],401)
@@ -35,7 +46,9 @@ class TaskApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status,200);self.assertFalse(value['execution_available'])
         self.assertFalse(value['routes'][0]['real_execution_eligible'])
     async def test_bounded_body_unknown_fields_and_spoofing(self):
-        for extra in ({'organization_id':str(uuid4())},{'actor_user_id':str(uuid4())},{'endpoint':'https://evil.invalid'},{'real_execution_eligible':True}):
+        for extra in ({'organization_id':str(uuid4())},{'actor_user_id':str(uuid4())},
+                      {'endpoint':'https://evil.invalid'},{'real_execution_eligible':True},
+                      {'credential':'hf_client_supplied_secret'}):
             self.assertEqual((await call(self.app,self.base,'POST',body={**self.body,**extra}))[0],422)
         for value in ['', 'é'*4097]:
             self.assertEqual((await call(self.app,self.base,'POST',body={**self.body,'prompt':value}))[0],422)

@@ -22,6 +22,8 @@ class Settings(BaseModel):
     api_port: int = Field(default=8000, ge=1, le=65535)
     database_url: SecretStr | None = Field(default=None, repr=False)
     economic_processor_database_url: SecretStr | None = Field(default=None, repr=False)
+    hf_inference_token: SecretStr | None = Field(default=None, repr=False)
+    hf_credential_authority_ref: str | None = Field(default=None, max_length=255, repr=False)
     database_timeout_seconds: float = Field(default=5.0, ge=0.1, le=30, allow_inf_nan=False)
     database_security_validation_timeout_seconds: float = Field(default=20.0, ge=0.1, le=30, allow_inf_nan=False)
     database_ca_file: str | None = Field(default=None, max_length=1024)
@@ -73,6 +75,19 @@ class Settings(BaseModel):
                 raise ValueError("JOUS_ECONOMIC_PROCESSOR_DATABASE_URL is invalid")
         return self
 
+    @model_validator(mode="after")
+    def validate_huggingface_credential(self):
+        if (self.hf_inference_token is None) != (self.hf_credential_authority_ref is None):
+            raise ValueError("Hugging Face credential configuration is incomplete")
+        if self.hf_inference_token is not None:
+            token = self.hf_inference_token.get_secret_value()
+            if (not token or len(token) > 4096 or
+                    any(ord(char) < 33 or ord(char) > 126 for char in token) or
+                    not self.hf_credential_authority_ref or
+                    not self.hf_credential_authority_ref.strip()):
+                raise ValueError("Hugging Face credential configuration is invalid")
+        return self
+
 
 class MigrationSettings(Settings):
     """Explicit admin-only settings type; never produced by runtime loading."""
@@ -89,6 +104,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         "api_port": "JOUS_API_PORT",
         "database_url": "JOUS_DATABASE_URL",
         "economic_processor_database_url": "JOUS_ECONOMIC_PROCESSOR_DATABASE_URL",
+        "hf_inference_token": "JOUS_HF_INFERENCE_TOKEN",
+        "hf_credential_authority_ref": "JOUS_HF_CREDENTIAL_AUTHORITY_REF",
         "database_timeout_seconds": "JOUS_DATABASE_TIMEOUT_SECONDS",
         "database_security_validation_timeout_seconds": "JOUS_DATABASE_SECURITY_VALIDATION_TIMEOUT_SECONDS",
         "database_ca_file": "JOUS_DATABASE_CA_FILE",

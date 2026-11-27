@@ -1,7 +1,8 @@
 # Supplier contract boundary
 
-This dependency-free Python package reserves the Jous-owned supply interface.
-Contracts and test doubles will be added in a later CORE.1A step.
+This Python package holds the supplier-neutral request/outcome contracts,
+source-owned route admission catalog, provisional local token budget, and
+provider adapters.
 
 Logical model identity, supplier route identity, and supplier-specific model
 identifiers must remain separate. Model selection and supplier selection are
@@ -16,12 +17,17 @@ pinned cross-model fallback remain customer policy.
 The `jous_supply` package contains neutral request/outcome contracts, a
 source-owned admission catalog, provisional local token counting and a bounded
 HF wire adapter. The HF/Qwen3-32B/DeepInfra route is **not operationally eligible**:
-`HOSTED_TOKEN_TEMPLATE_AUTHORITY_UNRESOLVED`. No configuration or credential can
-activate it. `execute()` denies before credential access or network activity.
+`HOSTED_TOKEN_TEMPLATE_AUTHORITY_UNRESOLVED`. Configuration and credentials do
+not alter that admission decision. Product route selection rejects the route
+before E1C, credential resolution, or adapter invocation. If a future reviewed
+admission change enables it, the adapter supports one authenticated, pinned
+request and has no retry or provider fallback.
 
 `exercise_offline()` accepts only an in-memory HTTPX MockTransport and cannot
-open a provider socket. Production composition never uses that seam. Requests
-are non-streaming with no application retry/fallback. Only normalized allowlisted
+open a provider socket. Production composition never uses that seam. The
+production adapter accepts only the server-resolved HF credential and exact
+server-owned route identity; it never accepts client credentials. Requests are
+non-streaming with no application retry/fallback. Only normalized allowlisted
 evidence can leave the adapter; reasoning/raw envelopes are discarded.
 
 Use only hash-checked packaged assets under `model_assets/qwen3_32b`.
