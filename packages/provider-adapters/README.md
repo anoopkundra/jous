@@ -24,11 +24,16 @@ admission change enables it, the adapter supports one authenticated, pinned
 request and has no retry or provider fallback.
 
 `exercise_offline()` accepts only an in-memory HTTPX MockTransport and cannot
-open a provider socket. Production composition never uses that seam. The
-production adapter accepts only the server-resolved HF credential and exact
-server-owned route identity; it never accepts client credentials. Requests are
-non-streaming with no application retry/fallback. Only normalized allowlisted
-evidence can leave the adapter; reasoning/raw envelopes are discarded.
+open a provider socket. Production composition never uses that seam. The HF
+adapter accepts only the server-resolved HF credential and exact server-owned
+route identity; the OpenRouter adapter similarly accepts only its resolved
+credential and a separate offline-only Gemma/DeepInfra route fixture. That
+fixture is deliberately absent from the production route catalog and cannot be
+selected by route evaluation. OpenRouter requests use a single-provider
+allowlist and disable provider fallback. Both adapters are non-streaming with
+no application retry/fallback. Only normalized allowlisted execution evidence
+leaves the adapter; supplier-reported monetary cost is not added to the
+supplier-neutral outcome or Jous economics.
 
 Use only hash-checked packaged assets under `model_assets/qwen3_32b`.
 `Tokenizer.from_pretrained` and runtime Hub downloads are prohibited. The local

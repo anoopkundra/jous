@@ -25,6 +25,34 @@ class SupplierCredentialResolver(Protocol):
 
 
 @dataclass(frozen=True)
+class CredentialResolverRegistration:
+    supplier_id: str
+    underlying_provider: str
+    resolver: SupplierCredentialResolver
+
+
+class SupplierCredentialResolverRegistry:
+    """Select a credential resolver only from processor-authorized supplier identity."""
+    def __init__(self, registrations=()):
+        entries = {}
+        for registration in registrations:
+            key = (registration.supplier_id, registration.underlying_provider)
+            if not all(isinstance(value, str) and value for value in key) or key in entries:
+                raise ValueError("Credential resolver registration identity is invalid")
+            entries[key] = registration.resolver
+        self._resolvers = MappingProxyType(entries)
+
+    async def resolve(self, authority: Mapping[str, Any]) -> ResolvedSupplierCredential:
+        if not isinstance(authority, Mapping):
+            raise RouteUnavailable("Supplier credential authority is unavailable")
+        key = (authority.get("supplier_id"), authority.get("underlying_provider"))
+        resolver = self._resolvers.get(key)
+        if resolver is None:
+            raise RouteUnavailable("Supplier credential authority is unavailable")
+        return await resolver.resolve(authority)
+
+
+@dataclass(frozen=True)
 class AdapterRegistration:
     """A server-owned adapter binding for one exact supplier route identity."""
     route_id: str
