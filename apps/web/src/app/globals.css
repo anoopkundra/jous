@@ -1,7 +1,45 @@
 @import "tailwindcss";
-:root { color-scheme: light; }
-body { margin: 0; background: #f8fafb; color: #17212e; font-family: Arial, Helvetica, sans-serif; -webkit-font-smoothing: antialiased; }
-label { display: block; margin-bottom: .5rem; font-size: .875rem; font-weight: 600; color: #334155; }
-.brand { font-size: 1.8rem; font-weight: 800; letter-spacing: -.09em; color: #142b32; text-decoration: none; }
+:root { color-scheme: light; font-synthesis: none; text-rendering: optimizeLegibility; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #f5f7f8; color: #17212e; font-family: Arial, Helvetica, sans-serif; -webkit-font-smoothing: antialiased; }
+button, input, textarea { font: inherit; }
+::selection { background: #cdebe5; color: #123a37; }
+a { color: inherit; }
+label { display: block; margin-bottom: .5rem; font-size: .8125rem; font-weight: 650; color: #334155; }
+.brand { font-size: 1.8rem; font-weight: 800; letter-spacing: -.09em; color: #142b32; text-decoration: none; line-height: 1; }
 .brand span { color: #13766e; }
-.eyebrow { font-size: .7rem; letter-spacing: .16em; font-weight: 700; color: #0f766e; }
+.eyebrow { font-size: .68rem; letter-spacing: .15em; font-weight: 750; color: #0f766e; }
+.app-shell { min-height: 100vh; }
+.app-header { position: sticky; z-index: 20; top: 0; display: flex; min-height: 72px; align-items: center; justify-content: space-between; gap: 1rem; border-bottom: 1px solid #e4e9eb; background: rgb(255 255 255 / 94%); padding: .85rem clamp(1rem, 3vw, 2.5rem); backdrop-filter: blur(14px); }
+.app-account { display: flex; min-width: 0; align-items: center; gap: clamp(.6rem, 2vw, 1.25rem); }
+.organization-label { max-width: min(42vw, 260px); overflow: hidden; color: #53616d; font-size: .8125rem; text-overflow: ellipsis; white-space: nowrap; }
+.mobile-primary-nav { display: flex; gap: .35rem; overflow-x: auto; border-bottom: 1px solid #e4e9eb; background: #fff; padding: .55rem 1rem; scrollbar-width: none; }
+.mobile-primary-nav::-webkit-scrollbar { display: none; }
+.app-body { display: grid; min-height: calc(100vh - 116px); grid-template-columns: minmax(0, 1fr); }
+.desktop-sidebar { display: none; }
+.app-content { min-width: 0; padding: clamp(1.25rem, 3vw, 2.5rem); }
+.primary-nav-link { display: flex; min-height: 42px; align-items: center; gap: .75rem; border-radius: .75rem; padding: .55rem .75rem; color: #52616d; font-size: .9rem; font-weight: 600; text-decoration: none; transition: background-color .15s ease, color .15s ease; }
+.primary-nav-link:hover { background: #f0f5f4; color: #174b47; }
+.primary-nav-link:focus-visible { outline: 2px solid #0f766e; outline-offset: 3px; }
+.primary-nav-link.active { background: #e7f3f1; color: #15534c; }
+.nav-mark { display: grid; width: 1.65rem; height: 1.65rem; place-items: center; border: 1px solid #cae5df; border-radius: .5rem; background: #fff; color: #13766e; font-size: .72rem; font-weight: 750; }
+.sidebar-label { margin: .5rem .75rem .8rem; color: #98a4ad; font-size: .64rem; font-weight: 750; letter-spacing: .13em; }
+.sidebar-note { min-width: 0; flex-shrink: 0; margin-top: auto; border-top: 1px solid #e8edef; padding: 1.25rem .75rem .75rem; }
+.sidebar-note p { max-width: 100%; margin: .55rem 0 0; overflow-wrap: break-word; color: #53616d; font-size: .82rem; line-height: 1.5; }
+.status-badge { display: inline-flex; min-height: 1.55rem; align-items: center; border: 1px solid; border-radius: 999px; padding: .12rem .55rem; font-size: .7rem; font-weight: 700; line-height: 1.2; white-space: nowrap; }
+.page-heading { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 1rem; }
+.page-title { margin: .45rem 0 0; font-size: clamp(1.75rem, 3vw, 2.25rem); font-weight: 650; letter-spacing: -.045em; line-height: 1.12; color: #172b32; }
+.page-description { max-width: 42rem; margin: .65rem 0 0; color: #65737e; font-size: .94rem; line-height: 1.65; }
+.workspace-panel { border: 1px solid #e3e9ea; border-radius: 1rem; background: white; box-shadow: 0 8px 24px rgb(23 40 47 / 3%); }
+.section-kicker { color: #71808a; font-size: .68rem; font-weight: 750; letter-spacing: .11em; text-transform: uppercase; }
+@media (min-width: 1024px) {
+  .mobile-primary-nav { display: none; }
+  .app-body { min-height: calc(100vh - 72px); grid-template-columns: 220px minmax(0, 1fr); }
+  .desktop-sidebar { position: sticky; top: 72px; display: flex; height: calc(100vh - 72px); flex-direction: column; overflow-y: auto; border-right: 1px solid #e4e9eb; background: #fbfcfc; padding: 1.5rem 1rem 3rem; }
+}
+@media (max-width: 420px) {
+  .app-header { min-height: 64px; padding-inline: .9rem; }
+  .app-header .brand { font-size: 1.6rem; }
+  .organization-label { max-width: 35vw; font-size: .72rem; }
+  .app-content { padding: 1.1rem .9rem 2rem; }
+}

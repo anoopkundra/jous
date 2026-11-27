@@ -17,6 +17,8 @@ const jwk = { ...publicKey.export({ format: "jwk" }), alg: "ES256", kid: "offlin
 let fixtureEligible = true;
 let fixtureDisposition = 'succeeded';
 let failTaskPost = false;
+let failRouteOptions = false;
+let failTaskHistory = false;
 let tasks: any[] = [];
 let rejectIdentity = false;
 let stalledAuth = "";
@@ -63,7 +65,7 @@ test.beforeAll(async () => {
     if (!req.headers.authorization?.startsWith("Bearer ey")) return json(res, 401, {});
     if (rejectIdentity) return json(res, 401, { error: { message: "internal_fixture_unmapped_disabled" } });
     const taskBase = "/api/projects/" + projectId + "/tasks";
-    if (req.url === taskBase + "/options") return json(res,200,{routes:[{route_id:"offline-fixture",logical_model_id:"offline-fixture",real_execution_eligible:fixtureEligible}],execution_available:fixtureEligible});
+    if (req.url === taskBase + "/options") return failRouteOptions ? json(res,503,{}) : json(res,200,{routes:[{route_id:"offline-fixture",logical_model_id:"offline-fixture",real_execution_eligible:fixtureEligible}],execution_available:fixtureEligible});
     if (req.url === taskBase && req.method === "POST") {
       if (failTaskPost) return json(res,503,{});
       const input=JSON.parse(body);
@@ -73,6 +75,7 @@ test.beforeAll(async () => {
     if (req.url?.startsWith(taskBase) && req.method === 'GET') {
       const url=new URL(req.url,base);const id=url.pathname.slice(taskBase.length+1);
       if(id){const task=tasks.find(t=>t.id===id);return json(res,task?200:404,task??{});}
+      if(failTaskHistory)return json(res,503,{});
       const start=url.searchParams.has('after')?tasks.findIndex(t=>t.id===url.searchParams.get('after'))+1:0;
       const page=tasks.slice(start,start+2);
       return json(res,200,{tasks:page.map(t=>({id:t.id,prompt_preview:t.prompt.slice(0,256),status:t.status})),next_cursor:start+2<tasks.length?page[page.length-1].id:null});
@@ -119,7 +122,7 @@ test.afterAll(async () => {
   }
   await Promise.all([auth, api].filter(Boolean).map((s) => new Promise<void>((resolve) => { s.close(() => resolve()); s.closeAllConnections(); })));
 });
-test.beforeEach(async ({ page }) => { projects = []; tasks=[];fixtureEligible=true;fixtureDisposition="succeeded";failTaskPost=false;observations = []; rejectIdentity = false; stalledAuth = ""; authRequests = []; abortedAuth = 0;
+test.beforeEach(async ({ page }) => { projects = []; tasks=[];fixtureEligible=true;fixtureDisposition="succeeded";failTaskPost=false;failRouteOptions=false;failTaskHistory=false;observations = []; rejectIdentity = false; stalledAuth = ""; authRequests = []; abortedAuth = 0;
   await page.route("**/*", (route) => { const u = new URL(route.request().url()); return ["127.0.0.1", "localhost"].includes(u.hostname) ? route.continue() : route.abort(); }); });
 async function login(page: Page) { await page.goto("/login"); await page.getByLabel("Email address").fill("first@example.test"); await page.getByLabel("Password", { exact: true }).fill("offline-fixture-only"); await page.getByRole("button", { name: "Sign in", exact: true }).click(); await expect(page).toHaveURL(/\/projects$/); }
 
@@ -137,7 +140,7 @@ async function workspace(page:Page) {
 }
 test("offline submission persists and reopens safe text without replay",async({page})=>{
   await workspace(page);await expect(page.getByRole('button',{name:'Run task'})).toBeDisabled();
-  await page.getByLabel('What would you like to work on?').fill('Summarize project');
+  await page.getByLabel('What should Jous run?').fill('Summarize project');
   await page.getByRole('button',{name:'Run task'}).click();
   await expect(page.locator('pre')).toContainText('Actual mock result');
   expect(await page.evaluate(()=>('injected' in window))).toBe(false);
@@ -148,18 +151,35 @@ test("offline submission persists and reopens safe text without replay",async({p
 });
 for(const disposition of ['claimed','known_error','unknown','refused']) test('renders '+disposition,async({page})=>{
   fixtureDisposition=disposition;await workspace(page);
-  await page.getByLabel('What would you like to work on?').fill('Task');await page.getByRole('button',{name:'Run task'}).click();
+  await page.getByLabel('What should Jous run?').fill('Task');await page.getByRole('button',{name:'Run task'}).click();
   await expect(page.getByText(disposition==='claimed'?'Claimed - outcome pending':disposition==='unknown'?'Unknown outcome - this task will not be retried':disposition==='known_error'?'Task could not be completed':'Request declined')).toBeVisible();
   await page.reload();expect(observations.filter(x=>x.method==='POST'&&x.url.endsWith('/tasks'))).toHaveLength(1);
 });
 test('real admission state has no activation control',async({page})=>{
   fixtureEligible=false;await workspace(page);
   await expect(page.getByRole('button',{name:'Run task'})).toBeDisabled();
-  await expect(page.getByText('Execution is unavailable while supplier admission is pending. No task will be dispatched.')).toBeVisible();
+  await expect(page.getByText('Execution is not enabled')).toBeVisible();
+  await expect(page.getByText('Supplier admission is still pending. No task will be dispatched.')).toBeVisible();
+  await expect(page.getByRole('alert').filter({hasText:'Tasks are unavailable. Your project is still saved.'})).toHaveCount(0);
+  expect(observations.filter(x=>x.method==='POST'&&x.url.endsWith('/tasks'))).toHaveLength(0);
+});
+test('route-options failure remains an error and does not claim confirmed ineligibility',async({page})=>{
+  fixtureEligible=false;failRouteOptions=true;await workspace(page);
+  await expect(page.getByRole('alert').filter({hasText:'Tasks are unavailable. Your project is still saved.'})).toHaveText('Tasks are unavailable. Your project is still saved.');
+  await expect(page.getByText('Execution is not enabled')).toHaveCount(0);
+  await expect(page.getByText('Supplier admission is still pending. No task will be dispatched.')).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Run task'})).toBeDisabled();
+});
+test('task-history failure preserves confirmed ineligibility and reports unavailable tasks',async({page})=>{
+  fixtureEligible=false;failTaskHistory=true;await workspace(page);
+  await expect(page.getByText('Execution is not enabled')).toBeVisible();
+  await expect(page.getByText('Supplier admission is still pending. No task will be dispatched.')).toBeVisible();
+  await expect(page.getByRole('alert').filter({hasText:'Tasks are unavailable. Your project is still saved.'})).toHaveText('Tasks are unavailable. Your project is still saved.');
+  await expect(page.getByRole('button',{name:'Run task'})).toBeDisabled();
   expect(observations.filter(x=>x.method==='POST'&&x.url.endsWith('/tasks'))).toHaveLength(0);
 });
 test('ambiguous POST failure is never automatically replayed',async({page})=>{
-  failTaskPost=true;await workspace(page);await page.getByLabel('What would you like to work on?').fill('Task');
+  failTaskPost=true;await workspace(page);await page.getByLabel('What should Jous run?').fill('Task');
   await page.getByRole('button',{name:'Run task'}).click();await expect(page.getByRole('alert').filter({hasText:'Task outcome unavailable. Refresh tasks before submitting another request.'})).toContainText('Refresh tasks');
   await page.reload();expect(observations.filter(x=>x.method==='POST'&&x.url.endsWith('/tasks'))).toHaveLength(1);
 });

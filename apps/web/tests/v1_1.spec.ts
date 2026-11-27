@@ -58,6 +58,9 @@ test.beforeAll(async () => {
     observations.push({ method: req.method!, url: req.url!, headers: req.headers, body });
     if (!req.headers.authorization?.startsWith("Bearer ey")) return json(res, 401, {});
     if (rejectIdentity) return json(res, 401, { error: { message: "internal_fixture_unmapped_disabled" } });
+    const taskBase = "/api/projects/" + projectId + "/tasks";
+    if (req.url === taskBase + "/options") return json(res, 200, { routes: [{ route_id: "offline-fixture", logical_model_id: "offline-fixture", real_execution_eligible: false }], execution_available: false });
+    if (req.url === taskBase && req.method === "GET") return json(res, 200, { tasks: [], next_cursor: null });
     if (req.url === "/api/me") return json(res, 200, { user_id: uid, organization: { id: org, name: "First organization" } });
     if (req.url === "/api/projects" && req.method === "POST") {
       const data = JSON.parse(body); const stamp = new Date().toISOString();
@@ -113,6 +116,11 @@ test("sign in, create My First Project, reopen workspace and sign out", async ({
   expect(created.status()).toBe(201);
   // The first workspace route may still be compiling in the dev-server fixture.
   await expect(page).toHaveURL(new RegExp(projectId), { timeout: 15000 }); await expect(page.getByRole("heading", { name: "My First Project", exact: true })).toBeVisible();
+  await expect(page.getByText("Execution is not enabled")).toBeVisible();
+  await expect(page.getByText("Supplier admission is still pending. No task will be dispatched.")).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: "Tasks are unavailable. Your project is still saved." })).toHaveCount(0);
+  expect(observations.some((request) => request.url.endsWith("/tasks/options"))).toBe(true);
+  expect(observations.some((request) => request.url.endsWith("/tasks"))).toBe(true);
   await expect(page.getByRole("button", { name: "Run task" })).toBeDisabled(); await expect(page.getByText("Our first focused workspace")).toBeVisible();
   await page.getByRole("link", { name: "Projects" }).click(); await page.getByRole("link", { name: /My First Project/ }).click(); await expect(page).toHaveURL(new RegExp(projectId));
   await page.getByRole("button", { name: "Sign out" }).click(); await expect(page).toHaveURL(/\/login$/); await page.goto("/projects"); await expect(page).toHaveURL(/\/login$/);
@@ -147,7 +155,7 @@ test("responsive workspace shell has no fake economics", async ({ page }) => {
   await page.getByLabel("Project name").fill("My First Project"); await page.getByRole("button", { name: "Create project", exact: true }).click();
   await expect(page.getByRole("heading", { name: "My First Project", exact: true })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-  await expect(page.getByPlaceholder("AI execution is coming in the next build.")).toBeDisabled();
+  await expect(page.getByPlaceholder("Task execution will be available when an eligible AI route is active.")).toBeDisabled();
   await expect(page.getByText(/\$0|Savings:|Rewards:/)).toHaveCount(0);
 });
 
