@@ -9,6 +9,8 @@ from .execution_service import ExecutionService
 from .economic_dispatch_authorization import EconomicDispatchAuthorizer
 from .economic_post_execution import EconomicPostExecutionProcessor
 from jous_supply.hugging_face import HuggingFaceAdapter
+from jous_supply.registry import HF_ROUTE
+from .supplier_dispatch import AdapterRegistration, SupplierAdapterRegistry
 
 
 def create_product_app(settings=None):
@@ -19,7 +21,11 @@ def create_product_app(settings=None):
     economic_processor = EconomicPostExecutionProcessor(app.state.settings)
     app.state.economic_dispatch_authorizer = authorizer
     app.state.economic_post_execution_processor = economic_processor
-    app.state.task_execution = ExecutionService(SQLTaskStore(app.state.database), HuggingFaceAdapter(),
+    adapters = SupplierAdapterRegistry((AdapterRegistration(
+        HF_ROUTE.route_id, HF_ROUTE.supplier_id, HF_ROUTE.underlying_provider,
+        HuggingFaceAdapter()),))
+    app.state.task_execution = ExecutionService(SQLTaskStore(app.state.database),
+                                                adapter_registry=adapters,
                                                 economic_authorizer=authorizer,
                                                 economic_processor=economic_processor,
                                                 logger=app.state.logger)

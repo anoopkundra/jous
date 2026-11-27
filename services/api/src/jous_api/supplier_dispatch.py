@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Mapping, Protocol
 
 from jous_supply.contracts import ResolvedSupplierCredential, RouteUnavailable
@@ -21,6 +22,38 @@ class DispatchPlan:
 
 class SupplierCredentialResolver(Protocol):
     async def resolve(self, authority: Mapping[str, Any]) -> ResolvedSupplierCredential: ...
+
+
+@dataclass(frozen=True)
+class AdapterRegistration:
+    """A server-owned adapter binding for one exact supplier route identity."""
+    route_id: str
+    supplier_id: str
+    underlying_provider: str
+    adapter: Any
+
+
+class SupplierAdapterRegistry:
+    """Resolve adapters only from trusted route objects, never request fields."""
+    def __init__(self, registrations=()):
+        entries = {}
+        for registration in registrations:
+            key = (registration.route_id, registration.supplier_id,
+                   registration.underlying_provider)
+            if not all(isinstance(value, str) and value for value in key):
+                raise ValueError("Adapter registration identity is invalid")
+            if key in entries:
+                raise ValueError("Adapter registration identity is duplicated")
+            entries[key] = registration.adapter
+        self._adapters = MappingProxyType(entries)
+
+    def resolve(self, route: Any) -> Any:
+        key = (getattr(route, "route_id", None), getattr(route, "supplier_id", None),
+               getattr(route, "underlying_provider", None))
+        adapter = self._adapters.get(key)
+        if adapter is None:
+            raise DispatchAuthorityError("Selected supplier adapter is unavailable")
+        return adapter
 
 
 class RejectingCredentialResolver:

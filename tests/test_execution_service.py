@@ -216,6 +216,23 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.decision["selected_route_id"],HF_ROUTE.route_id)
         self.assertEqual(result["supplier"],HF_ROUTE.supplier_id)
 
+    async def test_client_route_id_cannot_select_registered_adapter(self):
+        from jous_api.supplier_dispatch import AdapterRegistration, SupplierAdapterRegistry
+        from jous_supply.contracts import Outcome
+        selected=SimpleNamespace(execute=AsyncMock(return_value=Outcome(
+            'succeeded',response_text='selected',credential_authority_ref='ACCOUNT_A')))
+        unselected=SimpleNamespace(execute=AsyncMock())
+        registry=SupplierAdapterRegistry((
+            AdapterRegistration(HF_ROUTE.route_id,HF_ROUTE.supplier_id,HF_ROUTE.underlying_provider,selected),
+            AdapterRegistration('client-forced-route','other-supplier','OtherProvider',unselected),
+        ))
+        resolver,authorizer=fake_economic_components()
+        self.service=ExecutionService(self.store,adapter_registry=registry,credential_resolver=resolver,
+            economic_authorizer=authorizer,admission=lambda route:None)
+        await self.service.submit('mapped',self.store.project.id,data(route_id='client-forced-route'))
+        selected.execute.assert_awaited_once()
+        unselected.execute.assert_not_awaited()
+
     async def test_no_eligible_route_stops_before_task_authority_or_dispatch(self):
         from dataclasses import replace
         from jous_api.server_route_selection import ServerRouteSelector, _route_version
@@ -253,11 +270,17 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         async def adapter(request,credential):
             events.append("adapter")
             return Outcome('succeeded',response_text='fixture',credential_authority_ref=credential.credential_authority_ref)
+        class AdapterRegistry:
+            def resolve(inner,route):
+                events.append("adapter_resolved")
+                self.assertEqual((route.route_id,route.supplier_id,route.underlying_provider),
+                    (HF_ROUTE.route_id,HF_ROUTE.supplier_id,HF_ROUTE.underlying_provider))
+                return SimpleNamespace(execute=AsyncMock(side_effect=adapter))
         self.adapter.execute.side_effect=adapter
-        self.service=ExecutionService(self.store,self.adapter,credential_resolver=Resolver(),
+        self.service=ExecutionService(self.store,adapter_registry=AdapterRegistry(),credential_resolver=Resolver(),
             economic_authorizer=Authorizer(),admission=lambda route:None)
         await self.service.submit('mapped',self.store.project.id,data())
-        self.assertEqual(events,["evaluate","persist","authorization","credential","adapter"])
+        self.assertEqual(events,["evaluate","persist","authorization","adapter_resolved","credential","adapter"])
         self.assertEqual(self.store.decision["pricing_version_id"],"price-v1")
         self.assertEqual(self.store.decision["funding_authority_version"],1)
         self.assertEqual(self.store.decision["funding_authority_digest"],b"f"*32)
@@ -453,6 +476,58 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.adapter.execute.assert_not_awaited()
         self.assertEqual(result['execution']['error_code'],'not_dispatched')
         self.assertIsNotNone(self.store.decision)
+
+    async def test_processor_unavailable_never_resolves_or_selects_adapter(self):
+        from jous_api.supplier_dispatch import AdapterRegistration, SupplierAdapterRegistry
+        resolver=SimpleNamespace(resolve=AsyncMock())
+        adapter=SimpleNamespace(execute=AsyncMock())
+        authorizer=SimpleNamespace(authorize=AsyncMock(side_effect=OSError('processor unavailable')))
+        registry=SupplierAdapterRegistry((AdapterRegistration(
+            HF_ROUTE.route_id,HF_ROUTE.supplier_id,HF_ROUTE.underlying_provider,adapter),))
+        self.service=ExecutionService(self.store,adapter_registry=registry,credential_resolver=resolver,
+            economic_authorizer=authorizer,admission=lambda route:None)
+        result=await self.service.submit('mapped',self.store.project.id,data())
+        authorizer.authorize.assert_awaited_once()
+        resolver.resolve.assert_not_awaited()
+        adapter.execute.assert_not_awaited()
+        self.assertEqual(result['execution']['error_code'],'not_dispatched')
+
+    async def test_unregistered_selected_adapter_fails_after_authorization_before_credentials(self):
+        from jous_api.supplier_dispatch import SupplierAdapterRegistry
+        resolver=SimpleNamespace(resolve=AsyncMock())
+        authorizer=SimpleNamespace(authorize=AsyncMock(return_value=DispatchAuthorization(
+            True,'authorized','ACCOUNT_A',HF_ROUTE.route_id,1,HF_ROUTE.supplier_id,
+            HF_ROUTE.underlying_provider)))
+        self.service=ExecutionService(self.store,adapter_registry=SupplierAdapterRegistry(),
+            credential_resolver=resolver,economic_authorizer=authorizer,admission=lambda route:None)
+        result=await self.service.submit('mapped',self.store.project.id,data())
+        authorizer.authorize.assert_awaited_once()
+        resolver.resolve.assert_not_awaited()
+        self.assertEqual(result['execution']['error_code'],'not_dispatched')
+
+    async def test_adapter_failure_and_timeout_never_select_fallback(self):
+        from jous_api.supplier_dispatch import AdapterRegistration, SupplierAdapterRegistry
+        from jous_supply.contracts import Outcome
+        for failure in (RuntimeError('ambiguous adapter failure'),TimeoutError()):
+            self.setUp()
+            selected=SimpleNamespace(execute=AsyncMock(side_effect=failure))
+            fallback=SimpleNamespace(execute=AsyncMock(return_value=Outcome(
+                'succeeded',response_text='must not run',credential_authority_ref='ACCOUNT_A')))
+            registry=SupplierAdapterRegistry((
+                AdapterRegistration(HF_ROUTE.route_id,HF_ROUTE.supplier_id,HF_ROUTE.underlying_provider,selected),
+                AdapterRegistration('other-route','other-supplier','OtherProvider',fallback),
+            ))
+            resolver,authorizer=fake_economic_components()
+            self.service=ExecutionService(self.store,adapter_registry=registry,credential_resolver=resolver,
+                economic_authorizer=authorizer,admission=lambda route:None)
+            result=await self.service.submit('mapped',self.store.project.id,data())
+            self.assertEqual(result['status'],'unknown')
+            selected.execute.assert_awaited_once()
+            fallback.execute.assert_not_awaited()
+            await self.service.submit('mapped',self.store.project.id,data(
+                client_request_id=next(iter(self.store.rows.values())).client_request_id))
+            selected.execute.assert_awaited_once()
+            fallback.execute.assert_not_awaited()
 
     async def test_adapter_provenance_mismatch_does_not_persist_execution(self):
         from jous_supply.contracts import ResolvedSupplierCredential

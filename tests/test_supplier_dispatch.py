@@ -3,7 +3,8 @@ from types import SimpleNamespace
 from uuid import uuid4
 import unittest
 
-from jous_api.supplier_dispatch import DispatchAuthorityError, plan_dispatch, require_credential_match
+from jous_api.supplier_dispatch import (AdapterRegistration, DispatchAuthorityError,
+    SupplierAdapterRegistry, plan_dispatch, require_credential_match)
 from jous_supply.contracts import ResolvedSupplierCredential
 from jous_supply.registry import HF_ROUTE
 
@@ -100,6 +101,23 @@ class SupplierDispatchTests(unittest.TestCase):
         require_credential_match(plan, rotated)
         self.assertNotIn("secret-version-one", repr(first))
         self.assertNotIn("secret-version-two", repr(rotated))
+
+    def test_adapter_registry_requires_exact_server_route_supplier_and_provider(self):
+        adapter = object()
+        registry = SupplierAdapterRegistry((AdapterRegistration(
+            HF_ROUTE.route_id, HF_ROUTE.supplier_id, HF_ROUTE.underlying_provider, adapter),))
+        self.assertIs(registry.resolve(HF_ROUTE), adapter)
+        for changed in (
+            SimpleNamespace(**{**vars(HF_ROUTE), "route_id": "other-route"}),
+            SimpleNamespace(**{**vars(HF_ROUTE), "supplier_id": "other-supplier"}),
+            SimpleNamespace(**{**vars(HF_ROUTE), "underlying_provider": "other-provider"}),
+        ):
+            with self.assertRaises(DispatchAuthorityError):
+                registry.resolve(changed)
+
+    def test_unregistered_adapter_fails_closed(self):
+        with self.assertRaises(DispatchAuthorityError):
+            SupplierAdapterRegistry().resolve(HF_ROUTE)
 
 
 if __name__ == "__main__":

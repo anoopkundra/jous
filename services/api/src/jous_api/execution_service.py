@@ -11,6 +11,7 @@ from jous_supply.token_budget import count, BRANCH
 from .task_context import assemble, bounded
 from .task_service import dto, request_hash, SubmissionResult
 from .supplier_dispatch import (DispatchAuthorityError, RejectingCredentialResolver,
+                                AdapterRegistration, SupplierAdapterRegistry,
                                 plan_dispatch, require_credential_match)
 from .economic_dispatch_authorization import DispatchAuthorizationRequest
 from .server_route_selection import ServerRouteSelector
@@ -29,14 +30,22 @@ class OperationBudget:
 
 
 class ExecutionService:
-    def __init__(self, store, adapter, *, credential_resolver=None, economic_authorizer=None,
+    def __init__(self, store, adapter=None, *, adapter_registry=None, credential_resolver=None, economic_authorizer=None,
                  economic_processor=None, logger=None, route_selector=None,
                  admission=require_real_eligibility,
                  clock=lambda: datetime.now(timezone.utc), counter=count, monotonic=time.monotonic):
         # Alternate collaborators are dependency-injected in offline tests only.
         # Product composition always uses these defaults and the denied HF adapter.
         self.monotonic = monotonic
-        self.store, self.adapter, self.admission, self.clock, self.counter = store, adapter, admission, clock, counter
+        self.store, self.admission, self.clock, self.counter = store, admission, clock, counter
+        if adapter_registry is None:
+            # Compatibility for existing internal callers: the injected adapter
+            # is registered only for the frozen HF route identity.
+            from jous_supply.registry import HF_ROUTE
+            registrations = (() if adapter is None else (AdapterRegistration(
+                HF_ROUTE.route_id, HF_ROUTE.supplier_id, HF_ROUTE.underlying_provider, adapter),))
+            adapter_registry = SupplierAdapterRegistry(registrations)
+        self.adapter_registry = adapter_registry
         self.credential_resolver = credential_resolver or RejectingCredentialResolver()
         self.economic_authorizer = economic_authorizer
         self.economic_processor = economic_processor
@@ -145,8 +154,8 @@ class ExecutionService:
             return SubmissionResult(await self.read(principal,project_id,task_id),200)
         try:
             credential = None
+            selected_adapter = None
             plan = None
-            authorization = None
             async with self.store.unit(principal,project_id,execute=True) as unit:
                 task = await unit.task(task_id)
                 if unit.actor != task.actor_user_id: raise HTTPException(403,'Task unavailable')
@@ -168,22 +177,27 @@ class ExecutionService:
             if plan.funding_authority is not None:
                 if self.economic_authorizer is None or decision is None:
                     raise DispatchAuthorityError("Economic funding authorization is unavailable")
-                authorization = await self.economic_authorizer.authorize(
-                    DispatchAuthorizationRequest(
-                        task_id=task.id,
-                        organization_id=task.organization_id,
-                        project_id=task.project_id,
-                        actor_user_id=task.actor_user_id,
-                        dispatch_claim_id=task.dispatch_claim_id,
-                        funding_authority_id=decision["funding_authority_id"],
-                        funding_authority_version=decision["funding_authority_version"],
-                        funding_authority_digest=bytes(decision["funding_authority_digest"]),
-                        route_id=plan.route.route_id,
-                        route_version=decision["selected_route_version"],
-                        supplier_id=plan.route.supplier_id,
-                        underlying_provider=plan.route.underlying_provider,
+                try:
+                    authorization = await self.economic_authorizer.authorize(
+                        DispatchAuthorizationRequest(
+                            task_id=task.id,
+                            organization_id=task.organization_id,
+                            project_id=task.project_id,
+                            actor_user_id=task.actor_user_id,
+                            dispatch_claim_id=task.dispatch_claim_id,
+                            funding_authority_id=decision["funding_authority_id"],
+                            funding_authority_version=decision["funding_authority_version"],
+                            funding_authority_digest=bytes(decision["funding_authority_digest"]),
+                            route_id=plan.route.route_id,
+                            route_version=decision["selected_route_version"],
+                            supplier_id=plan.route.supplier_id,
+                            underlying_provider=plan.route.underlying_provider,
+                        )
                     )
-                )
+                except Exception:
+                    # Processor transport failure is an authorization denial;
+                    # it must never expose credentials or begin supplier I/O.
+                    raise DispatchAuthorityError("Economic funding authorization is unavailable") from None
                 if (not authorization.authorized or
                     authorization.credential_authority_ref !=
                         plan.funding_authority.get("credential_authority_ref") or
@@ -192,10 +206,17 @@ class ExecutionService:
                     authorization.supplier_id != plan.route.supplier_id or
                     authorization.underlying_provider != plan.route.underlying_provider):
                     raise DispatchAuthorityError("Economic funding authorization denied")
+                # Resolve only after the processor has authorized the exact
+                # persisted route and before any credential lookup or I/O.
+                selected_adapter = self.adapter_registry.resolve(plan.route)
                 credential = await self.credential_resolver.resolve(
                     authorization.resolver_binding()
                 )
                 require_credential_match(plan, credential)
+            else:
+                # No adapter can dispatch without the frozen processor-backed
+                # authorization boundary, including legacy task records.
+                raise DispatchAuthorityError("Economic funding authorization is unavailable")
         except (RouteUnavailable, DispatchAuthorityError, ValueError):
             result, usage_event_id = await self._finalize(principal,project_id,task_id,
                 Outcome('known_error',error_code='not_dispatched'),operation_end)
@@ -217,8 +238,8 @@ class ExecutionService:
             underlying_provider=plan.route.underlying_provider)
         try:
             async with asyncio.timeout(supplier_timeout):
-                outcome = (await self.adapter.execute(request, credential) if credential is not None
-                           else await self.adapter.execute(request))
+                outcome = (await selected_adapter.execute(request, credential) if credential is not None
+                           else await selected_adapter.execute(request))
         except TimeoutError:
             outcome = Outcome('unknown',error_code='provider_timeout',request_started_at=dispatch_started,
                               credential_authority_ref=None if credential is None else credential.credential_authority_ref)
