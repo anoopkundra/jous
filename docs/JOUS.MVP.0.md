@@ -4629,3 +4629,179 @@ The acceptance criterion is not that the MVP already possesses universal authori
 Canonical rule:
 
 > **Cost per credible outcome is the target economic metric; it becomes authoritative only when completion, attempt, acceptance, and economic evidence are governed by approved contracts.**
+
+---
+
+# 55. Progressive Customer Adoption, BYOK and Economic Access
+
+This section records the CTO-approved customer adoption sequence and clarifies how customer-owned provider access and Jous-qualified supply fit the existing supplier-neutral control plane. It is additive to the frozen implementation history: it does not activate a route, change E1C authorization, or authorize provider credentials or execution.
+
+## 55.1 Adoption sequence
+
+Jous must create economic value without requiring customers to replace their existing provider relationships:
+
+1. **CONNECT** — The customer connects supported provider API credentials or equivalent supported machine-to-machine authorization, or begins through eligible Direct-Jous supply.
+2. **CONTEXT** — The customer and Jous establish which project/task context may be used, where it resides, and the applicable handling policy.
+3. **UNDERSTAND** — Jous normalizes attributable usage and presents defensible project-level economic evidence with its provenance.
+4. **OPTIMIZE** — Jous evaluates eligible alternatives and identifies economically better routes; recommendations do not themselves authorize execution.
+5. **AUTHORIZE** — The customer may explicitly authorize deterministic Jous Auto within a customer-approved supply envelope.
+6. **EXPAND** — The customer may optionally permit additional customer-authorized providers, Jous-qualified supply, models, suppliers, or capabilities.
+
+Customers are not required to consolidate provider relationships or purchase inference through Jous before receiving value from supported attribution, usage normalization, and economic evidence.
+
+## 55.2 BYOK scope
+
+BYOK means supported provider API credentials or equivalent supported machine-to-machine provider authorization. It does not include consumer subscriptions such as ChatGPT, Claude, or Gemini subscriptions unless a provider later exposes a supported programmatic authorization mechanism for that use. Provider API use must remain distinct from consumer application or subscription activity that Jous cannot observe or control.
+
+Customer credentials are customer-owned authority. They must be stored and resolved through an approved secure, scoped, auditable, and revocable server-side credential mechanism. Secrets do not belong in funding-authority or other economic records; those records may bind an opaque credential-authority reference.
+
+## 55.3 Economic execution modes
+
+These modes are economically distinct but use the same Jous-owned execution and evidence boundaries:
+
+### CUSTOMER-DIRECT / BYOK
+
+The customer owns the provider relationship and bears the provider cost. Jous may provide project/workload attribution, usage normalization, economic evidence, recommendations, and routing that the customer has authorized. Customer-paid provider spend must not create Jous supplier-expense or supplier-accrual ledger entries.
+
+### JOUS-ROUTED BYOK
+
+Jous selects an authorized route using customer-owned provider credentials. The customer remains the provider cost bearer; Jous owns the authorized economic routing decision, not the underlying provider expense. This mode does not authorize Jous to charge or accrue the customer's provider cost as Jous-borne supply.
+
+### JOUS-QUALIFIED / JOUS-BORNE SUPPLY
+
+Jous selects and uses supply only where the applicable Jous funding, credential, technical, and commercial authority permits execution. Existing E1C processor-backed authorization remains the dispatch boundary and is unchanged by this product definition.
+
+## 55.4 Economic provenance
+
+Project Economics must preserve provenance and must not present every computed cost as an authoritative customer invoice amount:
+
+- **COMPUTED / ESTIMATED COST** — derived from applicable pricing evidence and measured usage;
+- **PROVIDER-REPORTED COST** — cost evidence reported by the provider, when available; and
+- **RECONCILED COST** — cost matched against sufficiently authoritative provider billing evidence.
+
+Customer-specific negotiated rates, discounts, credits, tiers, cache treatment, and billing adjustments may make these amounts differ. Project Economics must expose the applicable evidence and provenance rather than collapse them into a misleading single value. A computed assessment is not, by itself, an invoice, customer charge, or reconciled bill.
+
+## 55.5 Jous Auto authority
+
+Jous Auto is Jous-owned economic decision intelligence. For the MVP it must be deterministic, versioned, auditable, and explainable. It must not delegate Jous economic authority to Vercel Auto, OpenRouter fallback/routing behavior, or another gateway's automatic routing.
+
+Jous Auto may operate only within customer-approved supply permissions and must require commercial eligibility as well as technical eligibility. Logical model choice remains separate from supplier choice. When the customer explicitly authorizes it, the eligible search space may include both customer-owned provider access and Jous-qualified supply. Customer policy constrains optimization; Jous optimizes only within those constraints.
+
+## 55.6 Shared execution and economic engine
+
+Workspace, a future OpenAI-compatible Jous API, and other approved execution entry points converge on the same Jous-owned semantics:
+
+**Authorization → RouteDecision → Execution → UsageEvent → EconomicReceipt → Ledger / reconciliation evidence**
+
+An API or SDK is another entry point to the same control plane, not a second routing or accounting authority. MCP remains complementary economic-intelligence and action/context integration; it is not the primary high-throughput inference transport.
+
+## 55.7 Current implementation sequence
+
+The current intended sequence is:
+
+1. **V1.5A-2** — Customer-safe Project Economics read model and UI.
+2. **BYOK.1A** — Customer provider connection and credential-lifecycle foundation.
+3. **BYOK.1B** — CUSTOMER_DIRECT execution and economic attribution.
+4. **AUTO.1** — Customer-approved supply policy and explicit commercial eligibility.
+5. **AUTO.2** — Deterministic Jous Auto across authorized, eligible supply.
+
+**Independent gated track:** V1.4G-2 DeepInfra Direct economic-route admission may proceed only after its external evidence gate closes; it is not a prerequisite for the BYOK/AUTO sequence above.
+
+**Future MVP:** OpenAI-compatible Jous API as another front door to the same execution and economic engine, after the Workspace economic path is proven.
+
+This sequence does not authorize route activation, credential provisioning, or changes to E1C. Unless separately authorized, MCP execution expansion, Rewards Marketplace, autonomous/learning routing, and outcome-based optimization remain post-MVP.
+
+Direct-Jous/freemium execution is a separately scoped and authorized MVP workstream using the same economic engine; this document assigns it no new milestone number. Broad multimodal provider rollout also requires separate authorization.
+
+## 55.8 Product position and parallel entry paths
+
+Jous is the **economic layer for AI spend**. Its canonical promise is:
+
+> **Make every AI dollar go further.**
+
+Jous may orchestrate suppliers while remaining vendor-neutral. It is not an inference provider, proprietary model provider, merely an AI gateway or model router, a chatbot, a model marketplace, or a customer-memory warehouse. The economic decision should ultimately answer: **How should the customer's next authorized AI dollar be spent?**
+
+Customers have two parallel entry paths:
+
+- **CUSTOMER-AUTHORIZED PROVIDER CONNECTION:** Begin with provider relationships/accounts the customer already owns and progressively use Jous for provider connection, context orchestration, economic visibility, optimization, authorized Jous Auto, and optional Jous-qualified supply.
+- **DIRECT JOUS:** Sign up without first creating or connecting an account with each underlying AI provider. Subject to Jous commercial authority and route admission, the customer may use eligible Jous-qualified supply.
+
+These paths converge. Direct-Jous customers are not permanently limited to Jous-qualified supply, and customer-authorized connections are not a prerequisite for becoming a Jous customer. A customer-approved supply universe may eventually contain both customer-authorized connections and Jous-qualified supply. For every route, funding authority, credential authority, account owner, cost bearer, commercial eligibility, and accounting treatment remain explicit. Customer-direct provider expense is not Jous supplier expense.
+
+> **How a customer enters Jous must not determine the permanent boundary of the customer's available AI supply.**
+
+## 55.9 Customer-authorized provider connections
+
+The architectural term is **CUSTOMER-AUTHORIZED PROVIDER CONNECTION**. “BYOK” may remain shorthand, but Jous must not assume every provider requires a customer to paste an API key. Depending on what a provider supports, connection mechanisms may include API keys, service-account or workload credentials, OAuth/delegated authorization, provider-linked authorization or billing, cloud IAM, or equivalent machine-to-machine mechanisms. These are architectural categories, not claims that Jous currently supports each mechanism.
+
+Initial high-priority product-direction targets are the **OpenAI API**, **Anthropic / Claude API**, and **Google Gemini API**. These integrations are not represented as implemented. Consumer subscriptions do not automatically grant API access: a ChatGPT subscription is not automatically OpenAI API access; a Claude consumer subscription is not automatically Anthropic API access; and a Gemini consumer subscription is not automatically Gemini API access. Jous may direct customers to the provider's supported programmatic setup where needed.
+
+Provider connection friction is a product and supply qualification consideration. Future evaluation may consider supported authorization, onboarding friction, credential scope, revocation, organization/project scoping, billing visibility, usage evidence, capability/model discovery, security, account ownership, and commercial suitability. Low friction never weakens tenant isolation, secret handling, revocation, credential scoping, customer authorization, or auditability.
+
+The conceptual connection journey is:
+
+**CONNECT PROVIDER → authorize/provide supported credential → verify authorization → bind to the correct customer organization → determine usable capabilities where feasible → apply customer policy → permit observation, recommendation, or routing only when separately authorized.**
+
+## 55.10 Direct-Jous freemium and its economic authority
+
+The Direct-Jous acquisition path is intended to support a **bounded freemium** experience. A customer may sign up, create/use a project, perform a limited set of supported AI tasks, and receive eligible Jous-qualified free or economically bounded supply without first connecting an external provider account. This can reduce acquisition friction, demonstrate the Jous project/context/economic experience, and provide a path to additional capabilities and supply.
+
+No exact quota or free route is defined or authorized here. Future limits may apply to usage, requests, tokens, context size, capabilities, routes/models, concurrency, image, audio, video, or other economically relevant use. A free customer never implicitly authorizes unlimited Jous-borne supplier expense. Future economic controls may include user/account, organization, project, or time-period allowances; capability/route limits; maximum Jous-borne exposure; abuse, rate, and concurrency controls; and promotional-credit authority. No production values are set by this section.
+
+“Free to the customer” is not synonymous with “zero cost to Jous.” Future records must distinguish at least:
+
+- **PROVIDER-FREE SUPPLY:** the qualified supplier charges zero for the applicable use within an authorized allowance;
+- **JOUS-FUNDED PROMOTIONAL SUPPLY:** Jous bears supplier cost while charging the customer zero for an authorized promotion; and
+- **PARTNER / CREDIT-FUNDED SUPPLY:** an authorized provider/partner credit, promotion, reward, committed capacity, sponsorship, or equivalent source funds the execution.
+
+These sources must not collapse into a generic free accounting state. Customer price may be zero while underlying economic cost is non-zero; usage and economic evidence remain measurable.
+
+Jous Free has two complementary upgrade paths: **CONNECT EXISTING AI**, where the customer connects eligible customer-authorized supply and keeps using Jous as the economic/orchestration layer; and **UPGRADE THROUGH JOUS**, where the customer receives additional paid Jous-qualified supply/capabilities without independently establishing every underlying supplier relationship. A customer may combine free eligible, customer-authorized, and paid Jous-qualified supply in one customer-approved supply universe. Jous Free, customer-direct/BYOK, and paid Jous-qualified execution use the same core economic system; free is not a separate economic system.
+
+## 55.11 Capability-neutral economics and measurable units
+
+Text inference is Vertical 1, not the permanent boundary of the Jous economic layer. Jous economically orchestrates a **required capability**; models, providers, and suppliers are eligible implementations/routes for that capability. A project should not need redesign because its underlying model, provider, or supplier changes.
+
+Future capabilities may include general text, reasoning, coding, embeddings, image generation/editing, speech generation, transcription, audio processing, video generation/editing, multimodal understanding, and other AI capabilities. This section creates no production capability IDs.
+
+The long-term economic evidence architecture must not assume all AI consumption is token-priced text. Applicable measured units may include input/output/cached tokens, images, generated-video seconds, audio minutes, characters, requests, compute duration, economically relevant storage/retrieval, or other provider-defined units. This section defines no generalized usage schema.
+
+## 55.12 Context portability and customer context ownership
+
+Jous must not assume provider-native conversation or session state is portable. A session identifier from one provider does not establish the context another provider needs to continue a project or task. When an authorized task may move between eligible models/providers, Jous needs a provider-neutral **CONTEXT ENVELOPE** representing or referencing the authorized context necessary for that task. Provider adapters may translate/render that envelope into the selected route's request format.
+
+Conceptually, a Context Envelope may identify or reference the project objective and instructions, current task, relevant prior decisions and task outputs, authorized artifacts/documents, selected relevant conversation/history, context provenance/version, sensitivity, customer data-handling policy, and placement/region restrictions where applicable. This establishes no final schema or serialization format.
+
+Jous owns the context orchestration required for economic execution; it need not own all customer memory. Durable context may remain in the customer's application, IDE, database/data store, enterprise memory platform, approved external memory provider, or another explicitly authorized source. The Workspace MVP may retain the bounded project/task context it already requires. Future API/MCP/context integrations may reference or retrieve customer-controlled context rather than require wholesale migration to Jous. This section does not authorize a memory platform, vector database, or RAG system.
+
+## 55.13 Context-aware switching and eligibility before price
+
+If a customer is part-way through a project and Jous identifies another eligible model/provider for a later task, Jous must not assume the new provider knows the prior provider's conversation. Subject to customer authorization and policy, the conceptual path is:
+
+**existing project/context sources → select relevant authorized task context → construct/version provider-neutral Context Envelope → apply context/data policy → evaluate eligible routes → render through the selected provider adapter → execute using the newly selected eligible route.**
+
+Context can materially change effective task economics. A model/provider with a lower advertised inference price may cost more for a task if it requires substantially more context to be supplied, retrieved, or reconstructed. Future economic evaluation may consider execution/model cost, supplier cost, context volume and input cost, retrieval/preparation cost, capability/quality requirements, and other authorized evidence. No production formula is defined here.
+
+Jous Auto must never send customer context to a route merely because that route is cheaper. Before economic ranking, applicable eligibility gates are evaluated in this conceptual order:
+
+**CAPABILITY ELIGIBILITY → CUSTOMER SUPPLY PERMISSION → CONTEXT / DATA POLICY → PRIVACY / SENSITIVITY REQUIREMENTS → REGION / PLACEMENT REQUIREMENTS WHERE APPLICABLE → COMMERCIAL ELIGIBILITY → TECHNICAL ELIGIBILITY → ECONOMIC OPTIMIZATION.**
+
+Only candidates passing the applicable gates participate in economic optimization. MVP decisions remain deterministic, versioned, and auditable. This section does not change current route-selection implementation.
+
+## 55.14 Heterogeneous supply authority and economic provenance
+
+When explicitly authorized, Jous Auto may evaluate a heterogeneous supply universe containing free eligible Jous supply, customer-authorized/BYOK supply, and paid Jous-qualified supply. These categories are not economically or accountingly identical. Each candidate preserves applicable evidence for capability, model, supplier/provider, account owner, credential and funding authority, cost bearer, customer price, underlying supplier cost, commercial status, context/data permission, technical eligibility, and route admission. Jous Auto selects only from candidates that pass required eligibility gates.
+
+Customer price and underlying supplier cost remain distinct. Preserve the existing provenance categories **COMPUTED / ESTIMATED COST**, **PROVIDER-REPORTED COST**, and **RECONCILED COST**. Customer-specific negotiated rates, discounts, credits, tiers, cache treatment, promotions, and billing adjustments may cause them to differ. A computed cost is not automatically a customer invoice, and customer-direct expense must not be posted as Jous supplier expense.
+
+Jous-qualified supply can expand the customer's available capability universe without requiring the customer to create/manage an account with every underlying supplier, subject to Jous commercial authority, route admission, customer permission, context/data policy, and capability eligibility. Customer-authorized provider connection is an adoption mechanism, not the permanent boundary of available supply.
+
+## 55.15 Shared engine and implementation limits
+
+Preserve the same core execution/economic authority for Workspace, a future OpenAI-compatible Jous API, customer-authorized provider execution, Direct-Jous execution, and other approved entry points:
+
+**customer authorization → capability requirement → context authorization / Context Envelope → eligible supply universe → economic route evaluation → RouteDecision → Execution → UsageEvent → EconomicReceipt → Ledger / reconciliation evidence.**
+
+Do not create separate BYOK, freemium, Direct-Jous, or Jous Auto accounting engines. MCP remains complementary and is not automatically the primary high-throughput inference transport.
+
+This documentation amendment authorizes no provider connection or credential-vault implementation; OpenAI, Anthropic, Gemini, OAuth, provider-linked billing, or cloud IAM integration; freemium limits, free-route activation, or promotional-credit provisioning; Context Envelope service/persistence, vector database, RAG, or memory platform; multimodal execution/adapters, new production capability IDs, or generalized usage-schema changes; database/migration or E1C changes; CUSTOMER_DIRECT dispatch; route activation; DeepInfra G-2; managed infrastructure access; provider calls; or dependency additions. All require their own authorization.
