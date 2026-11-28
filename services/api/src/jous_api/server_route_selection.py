@@ -9,13 +9,15 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
-from jous_supply.registry import HF_ROUTE
+from jous_supply.registry import HF_ROUTE, admission_compatibility_id
 
 from .route_economics import (
     LogicalModelVersion,
     PricingVersion,
     RouteDecision,
     RouteVersion,
+    _LEGACY_CONTEXT_ADMISSION,
+    _LEGACY_ECONOMIC_QUANTITY,
     decide_routes,
 )
 
@@ -70,6 +72,7 @@ def _route_version(route: Any) -> RouteVersion:
         admission_authorized=route.real_execution_eligible,
         token_authority_status="unresolved",
         route_authority_id=route.admission_version,
+        admission_compatibility_id=admission_compatibility_id(route),
     )
 
 
@@ -133,6 +136,9 @@ class ServerRouteSelector:
         decision_time: datetime,
         input_token_bound: int,
         output_allowance: int = 1024,
+        context_admission=_LEGACY_CONTEXT_ADMISSION,
+        economic_quantity=_LEGACY_ECONOMIC_QUANTITY,
+        admission_evidence_sha256: bytes | None = None,
     ) -> RouteSelection | None:
         candidates: Sequence[RouteCandidate] = await self._candidate_source(
             unit, logical_model_id, organization_id, decision_time
@@ -146,6 +152,9 @@ class ServerRouteSelector:
             decision_time=decision_time,
             input_token_bound=input_token_bound,
             output_allowance=output_allowance,
+            context_admission=context_admission,
+            economic_quantity=economic_quantity,
+            admission_evidence_sha256=admission_evidence_sha256,
         )
         if decision.selected_route_id is None:
             return None
@@ -169,6 +178,15 @@ def decision_insert_values(task: Any, selection: RouteSelection) -> dict[str, An
     funding = candidate.funding_binding
     if pricing is None or funding is None or decision.selected_route_id is None:
         raise ValueError("Selected route lacks immutable pricing or funding authority")
+    task_parameters = getattr(task, "request_parameters", None)
+    task_admission = (task_parameters.get("admission_authority")
+                      if isinstance(task_parameters, dict) else None)
+    task_admission_digest = (None if task_admission is None else
+                             task_admission.get("evidence_sha256"))
+    decision_admission_digest = (None if decision.admission_evidence_sha256 is None else
+                                 decision.admission_evidence_sha256.hex())
+    if task_admission_digest != decision_admission_digest:
+        raise ValueError("Route decision admission evidence mismatch")
     snapshot, digest = decision.snapshot_evidence()
     return {
         "task_id": task.id,

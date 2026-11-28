@@ -100,6 +100,23 @@ class ServerRouteSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(values["snapshot_sha256"], bytes.fromhex(selected.decision.sha256))
         self.assertNotIn("cost_bearer", values)
 
+    async def test_admission_evidence_digest_is_bound_into_route_snapshot(self):
+        digest = b"a" * 32
+        async def source(unit, logical_model_id, organization_id, at):
+            return (candidate("route-a"),)
+        selected = await ServerRouteSelector(source).select(
+            object(), HF_ROUTE.logical_model_id, uuid4(), decision_time=NOW,
+            input_token_bound=10, output_allowance=10, admission_evidence_sha256=digest)
+        task = SimpleNamespace(id=uuid4(), organization_id=uuid4(), project_id=uuid4(),
+            actor_user_id=uuid4(), dispatch_claim_id=uuid4(),
+            request_parameters={"admission_authority": {"evidence_sha256": digest.hex()}})
+        values = decision_insert_values(task, selected)
+        self.assertIn(digest.hex(), values["decision_snapshot"])
+        self.assertEqual(values["snapshot_sha256"], bytes.fromhex(selected.decision.sha256))
+        task.request_parameters["admission_authority"]["evidence_sha256"] = "b" * 64
+        with self.assertRaises(ValueError):
+            decision_insert_values(task, selected)
+
     async def test_runtime_funding_candidate_query_uses_only_granted_non_bearer_columns(self):
         from unittest.mock import AsyncMock
         from jous_api.task_service import SQLUnit

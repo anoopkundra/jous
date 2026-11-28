@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from jous_supply.contracts import ExecutionRequest, Outcome, RouteUnavailable
 from jous_supply.registry import require_real_eligibility, catalog_digest
 from jous_supply.token_budget import count, BRANCH
+from .admission_authority import QwenAdmissionAuthority
 from .task_context import assemble, bounded
 from .task_service import dto, request_hash, SubmissionResult
 from .supplier_dispatch import (DispatchAuthorityError, RejectingCredentialResolver,
@@ -33,11 +34,13 @@ class ExecutionService:
     def __init__(self, store, adapter=None, *, adapter_registry=None, credential_resolver=None, economic_authorizer=None,
                  economic_processor=None, logger=None, route_selector=None,
                  admission=require_real_eligibility,
-                 clock=lambda: datetime.now(timezone.utc), counter=count, monotonic=time.monotonic):
+                 clock=lambda: datetime.now(timezone.utc), counter=count,
+                 admission_authority=None, monotonic=time.monotonic):
         # Alternate collaborators are dependency-injected in offline tests only.
         # Product composition always uses these defaults and the denied HF adapter.
         self.monotonic = monotonic
-        self.store, self.admission, self.clock, self.counter = store, admission, clock, counter
+        self.store, self.admission, self.clock = store, admission, clock
+        self.admission_authority = admission_authority or QwenAdmissionAuthority(counter)
         if adapter_registry is None:
             # Compatibility for existing internal callers: the injected adapter
             # is registered only for the frozen HF route identity.
@@ -105,7 +108,11 @@ class ExecutionService:
                     if old.request_sha256 != digest: raise HTTPException(409,'Request key already used')
                     return SubmissionResult(dto(old, await unit.outcome(old), now=self.clock()),200)
                 package, context_hash, system, user = assemble(unit.project, data.prompt, data.task_context, actor_id=unit.actor, captured_at=self.clock(), request_id=data.client_request_id)
-                n, evidence, manifest_hash = self.counter(system,user)
+                from jous_supply.registry import HF_ROUTE
+                admission_result = self.admission_authority.admit(system, user, context_hash, HF_ROUTE)
+                n = admission_result.bound_value
+                evidence = admission_result.legacy_evidence
+                manifest_hash = admission_result.tokenizer_manifest_sha256
                 selected = await self.route_selector.select(
                     unit,
                     data.logical_model_id,
@@ -113,6 +120,9 @@ class ExecutionService:
                     decision_time=self.clock(),
                     input_token_bound=n,
                     output_allowance=1024,
+                    context_admission=admission_result.context_admission,
+                    economic_quantity=admission_result.economic_quantity,
+                    admission_evidence_sha256=admission_result.generic_evidence_sha256,
                 )
                 if selected is None:
                     # No fabricated task/selected decision and no downstream
@@ -123,7 +133,8 @@ class ExecutionService:
                 digest = request_hash(data, selected_route_id=route.route_id)
                 parameters = {'schema_version':1,'route_id':route.route_id,'catalog_digest':catalog_digest(),
                     'route_snapshot':asdict(route),'limits':{'context_capacity':32768,'output_allowance':1024,'safety_margin':3277},
-                    'execution':{'stream':False,'max_tokens':1024,'temperature':0.7,'enable_thinking':False}}
+                    'execution':{'stream':False,'max_tokens':1024,'temperature':0.7,'enable_thinking':False},
+                    'admission_authority': admission_result.generic_evidence}
                 bounded(parameters,8192); bounded(evidence,8192)
                 now = self.clock()
                 values = dict(id=uuid4(),organization_id=unit.project.organization_id, project_id=project_id,

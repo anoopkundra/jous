@@ -726,7 +726,11 @@ def expected_constraints():
             if kind == 'c':
                 if check_expression is None:
                     raise ValueError('unrecognized expected CHECK constraint')
-            expected[(table.name,str(c.name))] = (kind,False,False,True,cols,'public' if kind=='f' else None,
+            # The generic-admission check is intentionally NOT VALID so
+            # frozen pre-migration Qwen rows remain readable. PostgreSQL still
+            # enforces it for all new task inserts and updates.
+            validated = not (table.name == 'tasks' and str(c.name) == 'ck_tasks_admission_authority')
+            expected[(table.name,str(c.name))] = (kind,False,False,validated,cols,'public' if kind=='f' else None,
                 target_table,target,'r' if kind=='f' else ' ','r' if kind=='f' else ' ',check_expression)
     return expected
 

@@ -5,7 +5,7 @@ from .database import DatabaseUnavailable
 from .usage_event_validation import validate_economic_usage_event_runtime
 
 
-REVISION = "0012_provider_connections"
+REVISION = "0013_provider_neutral_admission"
 _RELATIONS = text("""SELECT c.relname::text,pg_catalog.pg_get_userbyid(c.relowner)::text,c.relkind::text,
  c.relrowsecurity,c.relforcerowsecurity FROM pg_catalog.pg_class c
  JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace

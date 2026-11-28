@@ -50,6 +50,7 @@ TASK_CHECKS = {
      " AND jsonb_typeof(token_bound_evidence->'method') = 'string'"
      " AND jsonb_typeof(token_bound_evidence->'hosted_authority_state') = 'string'",
  'ck_tasks_json_bounds': ' AND '.join(f'octet_length({c}::text) <= 131072' for c in ('context_package','request_parameters','token_bound_evidence')),
+ 'ck_tasks_admission_authority': "request_parameters ? 'admission_authority' AND jsonb_typeof(request_parameters->'admission_authority') = 'object' AND request_parameters->'admission_authority' ?& ARRAY['schema_version','authority_type','authority_id','authority_version','compatibility','context_sha256','request_context_sha256','context_bound','economic_quantity','evidence_provenance','evidence_sha256'] AND octet_length((request_parameters->'admission_authority')::text) <= 8192",
  'ck_tasks_token_bounds': 'input_token_upper_bound BETWEEN 0 AND 28467 AND output_allowance = 1024 AND safety_margin = 3277 AND input_token_upper_bound + output_allowance + safety_margin <= 32768',
  'ck_tasks_deadline_order': "isfinite(created_at) AND isfinite(dispatch_deadline_at) AND dispatch_deadline_at > created_at AND dispatch_deadline_at <= created_at + interval '40 seconds'",
 }

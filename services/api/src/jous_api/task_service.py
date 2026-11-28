@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from uuid import uuid4
 import hashlib
+import json
 from sqlalchemy import select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from fastapi import HTTPException
@@ -140,8 +141,9 @@ class SQLUnit:
         """Read the exact persisted decision and bound non-secret authority in the auth transaction."""
         result = await self.session.execute(text("""SELECT
             d.task_id,d.organization_id,d.project_id,d.actor_user_id,d.dispatch_claim_id,
-            d.logical_model_id,d.logical_model_version,d.selected_route_id,d.selected_route_version,
-            d.pricing_version_id,d.funding_authority_id,d.funding_authority_version,d.funding_authority_digest,
+           d.logical_model_id,d.logical_model_version,d.selected_route_id,d.selected_route_version,
+           d.pricing_version_id,d.funding_authority_id,d.funding_authority_version,d.funding_authority_digest,
+           d.decision_snapshot,d.snapshot_sha256,
             p.pricing_version_id AS pricing_authority_id,p.route_id AS pricing_route_id,
             p.route_version AS pricing_route_version,p.pricing_status,
             EXISTS (SELECT 1 FROM public.route_pricing_revocations x
@@ -161,6 +163,18 @@ class SQLUnit:
          WHERE d.task_id=:task_id"""), {"task_id": task.id})
         row = result.mappings().one_or_none()
         if row is None:
+            return None, None
+        try:
+            snapshot_text = row["decision_snapshot"]
+            snapshot = json.loads(snapshot_text)
+            if hashlib.sha256(snapshot_text.encode("utf-8")).digest() != bytes(row["snapshot_sha256"]):
+                return None, None
+            task_evidence = task.request_parameters.get("admission_authority")
+            task_digest = None if task_evidence is None else task_evidence.get("evidence_sha256")
+            decision_digest = snapshot.get("admission_evidence_sha256")
+            if (task_digest is None) != (decision_digest is None) or task_digest != decision_digest:
+                return None, None
+        except (AttributeError, TypeError, ValueError, UnicodeError):
             return None, None
         decision = {name: row[name] for name in (
             "task_id","organization_id","project_id","actor_user_id","dispatch_claim_id",

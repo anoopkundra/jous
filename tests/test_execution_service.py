@@ -13,7 +13,7 @@ from jous_api.task_context import validate_claim
 from jous_api.execution_service import ExecutionService, OperationBudget
 from jous_api.economic_dispatch_authorization import DispatchAuthorization
 from jous_supply.contracts import Outcome
-from jous_supply.registry import HF_ROUTE
+from jous_supply.registry import HF_ROUTE, admission_compatibility_id
 from jous_supply.token_budget import count
 
 
@@ -66,7 +66,8 @@ class Store:
             route_kind="gateway",gateway_id="hugging_face_inference_providers",provider_selection="pinned",
             service_tier="standard",capabilities=("text_generation",),context_capacity=32768,
             operational_enabled=True,admission_authorized=True,token_authority_status="verified",
-            route_authority_id="unit-test-route-authority")
+            route_authority_id="unit-test-route-authority",
+            admission_compatibility_id=admission_compatibility_id(HF_ROUTE))
         pricing=PricingVersion(pricing_version_id="price-v1",route_id=HF_ROUTE.route_id,route_version=1,
             service_tier="standard",currency="USD",input_price_per_1m=Decimal("0.08"),
             output_price_per_1m=Decimal("0.28"),provider_request_fee=None,gateway_request_fee=None,
@@ -90,6 +91,7 @@ class Store:
             "pricing_authority_id":selection.decision.selected_pricing_version_id,
             "pricing_route_id":selection.decision.selected_route_id,"pricing_route_version":1,
             "pricing_status":"approved","pricing_is_revoked":False,
+            "admission_evidence_sha256":selection.decision.admission_evidence_sha256.hex(),
             "funding_authority_id":funding["funding_authority_id"],
             "funding_authority_version":funding["authority_version"],
             "funding_authority_digest":funding["authority_digest"]}

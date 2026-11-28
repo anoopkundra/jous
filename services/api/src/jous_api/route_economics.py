@@ -18,6 +18,8 @@ from typing import Mapping, Sequence
 USD = "USD"
 MONEY_SCALE = 12
 MAX_CANDIDATES = 64
+_LEGACY_ECONOMIC_QUANTITY = object()
+_LEGACY_CONTEXT_ADMISSION = object()
 MAX_DECISION_BYTES = 65_536
 MAX_TOKEN_COUNT = 2_147_483_647
 RATE_DENOMINATOR = Decimal("1000000")
@@ -34,6 +36,8 @@ class ReasonCode(StrEnum):
     CAPABILITY_MISMATCH = "CAPABILITY_MISMATCH"
     CONTEXT_UNSUPPORTED = "CONTEXT_UNSUPPORTED"
     TOKEN_AUTHORITY_UNRESOLVED = "TOKEN_AUTHORITY_UNRESOLVED"
+    CONTEXT_ADMISSION_UNAVAILABLE = "CONTEXT_ADMISSION_UNAVAILABLE"
+    ECONOMIC_QUANTITY_UNAVAILABLE = "ECONOMIC_QUANTITY_UNAVAILABLE"
     PRICING_MISSING = "PRICING_MISSING"
     PRICING_EXPIRED = "PRICING_EXPIRED"
     PRICING_NOT_EFFECTIVE = "PRICING_NOT_EFFECTIVE"
@@ -170,6 +174,7 @@ class RouteVersion:
     route_authority_id: str
     dynamic_provider_envelope_authorized: bool = False
     dynamic_provider_envelope_id: str | None = None
+    admission_compatibility_id: str | None = None
 
     def __post_init__(self):
         for field in ("route_id", "logical_model_id", "supplier_id", "supplier_native_model_id", "service_tier", "route_authority_id"):
@@ -194,6 +199,8 @@ class RouteVersion:
             raise ContractError("Pinned route requires an underlying provider")
         if self.provider_selection == "dynamic" and self.dynamic_provider_envelope_authorized and not self.dynamic_provider_envelope_id:
             raise ContractError("Authorized dynamic route requires envelope evidence")
+        if self.admission_compatibility_id is not None:
+            _identifier(self.admission_compatibility_id, "admission compatibility id")
         if self.token_authority_status not in {"verified", "unresolved"}:
             raise ContractError("Invalid token authority status")
         if type(self.operational_enabled) is not bool or type(self.admission_authorized) is not bool:
@@ -341,6 +348,7 @@ class RouteDecision:
     output_allowance: int
     candidate_evaluations: tuple[RouteEvaluation, ...]
     selection_rationale: tuple[str, ...]
+    admission_evidence_sha256: bytes | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "decision_time", _aware(self.decision_time, "decision time"))
@@ -364,6 +372,10 @@ class RouteDecision:
             raise ContractError("Invalid decision input token bound")
         if type(self.output_allowance) is not int or not 0 <= self.output_allowance <= MAX_TOKEN_COUNT:
             raise ContractError("Invalid decision output allowance")
+        if self.admission_evidence_sha256 is not None and (
+            type(self.admission_evidence_sha256) is not bytes or len(self.admission_evidence_sha256) != 32
+        ):
+            raise ContractError("Invalid admission evidence binding")
         if self.currency != USD:
             raise ContractError("V1.3A supports USD only")
         if len(self.candidate_evaluations) > MAX_CANDIDATES:
@@ -434,6 +446,10 @@ class RouteDecision:
             "candidate_evaluations": [_evaluation_payload(e) for e in self.candidate_evaluations],
             "selection_rationale": list(self.selection_rationale),
         }
+        # Omit this key for frozen legacy decisions; new task decisions bind
+        # their server-owned admission evidence digest into the snapshot.
+        if self.admission_evidence_sha256 is not None:
+            payload["admission_evidence_sha256"] = self.admission_evidence_sha256.hex()
         result = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
         if len(result.encode("utf-8")) > MAX_DECISION_BYTES:
             raise ContractError("Canonical decision exceeds size limit")
@@ -498,6 +514,8 @@ def evaluate_route(
     decision_time: datetime,
     input_token_bound: int,
     output_allowance: int,
+    context_admission=_LEGACY_CONTEXT_ADMISSION,
+    economic_quantity=_LEGACY_ECONOMIC_QUANTITY,
     required_capabilities: Sequence[str] = (),
     pricing: PricingVersion | None = None,
 ) -> RouteEvaluation:
@@ -521,10 +539,43 @@ def evaluate_route(
     needed = set(model.required_capabilities) | set(_capabilities(required_capabilities, "required capability"))
     if not needed.issubset(route.capabilities):
         operational.append(ReasonCode.CAPABILITY_MISMATCH.value)
-    if output_allowance > model.max_output_allowance or input_token_bound + output_allowance > min(model.context_capacity, route.context_capacity):
+    if context_admission is _LEGACY_CONTEXT_ADMISSION:
+        context_value = input_token_bound
+    elif (getattr(context_admission, "unit", None) == "input_tokens" and
+          getattr(context_admission, "status", None) == "VERIFIED" and
+          type(getattr(context_admission, "value", None)) is int and
+          0 <= context_admission.value <= MAX_TOKEN_COUNT and
+          getattr(context_admission, "compatibility_identity", None) is not None and
+          context_admission.compatibility_identity == route.admission_compatibility_id):
+        context_value = context_admission.value
+    else:
+        context_value = None
+        operational.append(ReasonCode.CONTEXT_ADMISSION_UNAVAILABLE.value)
+    if (output_allowance > model.max_output_allowance or context_value is None or
+            (context_value is not None and context_value + output_allowance >
+             min(model.context_capacity, route.context_capacity))):
         operational.append(ReasonCode.CONTEXT_UNSUPPORTED.value)
 
     estimate: Decimal | None = None
+    quantity_value = input_token_bound
+    if (economic_quantity is _LEGACY_ECONOMIC_QUANTITY and
+            context_admission is _LEGACY_CONTEXT_ADMISSION):
+        # Compatibility for frozen callers. New admission paths must pass an
+        # explicit typed quantity (or None, which fails closed); once a caller
+        # adopts typed context admission, the old shared integer is unavailable.
+        quantity_value = input_token_bound
+    elif economic_quantity is _LEGACY_ECONOMIC_QUANTITY:
+        economic.append(ReasonCode.ECONOMIC_QUANTITY_UNAVAILABLE.value)
+    elif economic_quantity is not None:
+        if (getattr(economic_quantity, "unit", None) != "input_tokens" or
+                getattr(economic_quantity, "status", None) != "VERIFIED" or
+                type(getattr(economic_quantity, "value", None)) is not int or
+                not 0 <= economic_quantity.value <= MAX_TOKEN_COUNT):
+            economic.append(ReasonCode.ECONOMIC_QUANTITY_UNAVAILABLE.value)
+        else:
+            quantity_value = economic_quantity.value
+    else:
+        economic.append(ReasonCode.ECONOMIC_QUANTITY_UNAVAILABLE.value)
     if pricing is None:
         economic.append(ReasonCode.PRICING_MISSING.value)
     else:
@@ -549,7 +600,7 @@ def evaluate_route(
         ):
             economic.append(ReasonCode.BILLING_BASIS_UNRESOLVED.value)
         if not economic:
-            estimate = effective_cost(input_token_bound, output_allowance, pricing.input_price_per_1m,
+            estimate = effective_cost(quantity_value, output_allowance, pricing.input_price_per_1m,
                                       pricing.output_price_per_1m, fee)
 
     operational_eligible = not operational
@@ -579,6 +630,9 @@ def decide_routes(
     decision_time: datetime,
     input_token_bound: int,
     output_allowance: int,
+    context_admission=_LEGACY_CONTEXT_ADMISSION,
+    economic_quantity=_LEGACY_ECONOMIC_QUANTITY,
+    admission_evidence_sha256: bytes | None = None,
     selector_version: str = "economic-cost-v0",
     required_capabilities: Sequence[str] = (),
 ) -> RouteDecision:
@@ -589,6 +643,10 @@ def decide_routes(
         if type(value) is not int or not 0 <= value <= MAX_TOKEN_COUNT:
             raise ContractError(f"Invalid {name}")
     _identifier(selector_version, "selector version")
+    if admission_evidence_sha256 is not None and (
+        type(admission_evidence_sha256) is not bytes or len(admission_evidence_sha256) != 32
+    ):
+        raise ContractError("Invalid admission evidence binding")
     _aware(decision_time, "decision time")
     ids = [(route.route_id, route.version) for route in routes]
     if len(set(ids)) != len(ids):
@@ -598,8 +656,9 @@ def decide_routes(
 
     evaluations = [
         evaluate_route(route, model, decision_time=decision_time, input_token_bound=input_token_bound,
-                       output_allowance=output_allowance, required_capabilities=required_capabilities,
-                       pricing=pricing_by_route.get(route.route_id))
+                       output_allowance=output_allowance, context_admission=context_admission,
+                       required_capabilities=required_capabilities,
+                       pricing=pricing_by_route.get(route.route_id), economic_quantity=economic_quantity)
         for route in routes
     ]
     eligible = sorted((item for item in evaluations if item.eligible),
@@ -635,4 +694,5 @@ def decide_routes(
         output_allowance=output_allowance,
         candidate_evaluations=stable_evaluations,
         selection_rationale=tuple(rationale),
+        admission_evidence_sha256=admission_evidence_sha256,
     )

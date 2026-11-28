@@ -81,8 +81,9 @@ def validate_claim(values):
     """Strict nested evidence, consistency and canonical bounds before INSERT."""
     from jous_supply.registry import HF_ROUTE, snapshot, catalog_digest
     from jous_supply.token_budget import HASHES, REVISION, BRANCH, MANIFEST_SHA256
+    from .admission_authority import verify_qwen_evidence
     from uuid import UUID
-    digest, _, _ = validate_package(values['context_package'])
+    digest, system, user = validate_package(values['context_package'])
     if values['context_package']['provenance']['prompt']['source_id'] != str(values['client_request_id']):
         raise ValueError('Invalid request provenance binding')
     if values['context_package']['provenance']['project']['actor_user_id'] != str(values['actor_user_id']):
@@ -92,9 +93,20 @@ def validate_claim(values):
     for key in ('id','organization_id','project_id','actor_user_id','client_request_id','dispatch_claim_id'):
         if type(values[key]) is not UUID: raise ValueError('Invalid binding')
     params = values['request_parameters']
+    if (type(values['tokenizer_manifest_sha256']) is not bytes or
+            len(values['tokenizer_manifest_sha256']) != 32):
+        raise ValueError('Invalid tokenizer manifest binding')
+    try:
+        generic = verify_qwen_evidence(
+            params.get('admission_authority'), values['token_bound_evidence'],
+            system=system, user=user, context_sha256=values['context_sha256'],
+            manifest=values['tokenizer_manifest_sha256'], route=HF_ROUTE)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ValueError('Invalid admission authority evidence') from None
     expected = {'schema_version':1,'route_id':HF_ROUTE.route_id,'catalog_digest':catalog_digest(),
         'route_snapshot':snapshot(),'limits':{'context_capacity':32768,'output_allowance':1024,'safety_margin':3277},
-        'execution':{'stream':False,'max_tokens':1024,'temperature':0.7,'enable_thinking':False}}
+        'execution':{'stream':False,'max_tokens':1024,'temperature':0.7,'enable_thinking':False},
+        'admission_authority': generic}
     if canonical(params) != canonical(expected): raise ValueError('Invalid admission evidence')
     n=values['input_token_upper_bound']
     evidence = {'schema_version':1,'asset_revision':REVISION,'asset_hashes':HASHES,'method':'LOCAL_PROVISIONAL',
