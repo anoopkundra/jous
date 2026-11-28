@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 import re
 import sys
+from decimal import Decimal
 from contextlib import contextmanager
 from time import perf_counter
 
@@ -23,6 +24,7 @@ from jous_supply.registry import resolve as resolve_source_route
 EXPECTED_REVISION = "0006_snapshot_binding"
 ECONOMIC_LEDGER_REVISION = "0009_economic_ledger_core"
 PROVIDER_CONNECTION_SUCCESSOR_REVISION = "0015_openai_data_transmission"
+CUSTOMER_DIRECT_REFERENCE_REVISION = "0016_customer_direct_pricing"
 TABLES = {"route_pricing_versions", "route_pricing_revocations", "route_decisions"}
 EXPECTED_COLUMNS = {
     "route_pricing_versions": {
@@ -158,6 +160,19 @@ POLICY_SOURCE = {
 
 def validate_source_route_pricing(route: RouteVersion, pricing: PricingVersion) -> bool:
     """Match price evidence to source-owned identity; never grants admission."""
+    if route.route_id == "openai.gpt-6-2-sol.customer-direct.v1":
+        return (
+            route.version == 1 and route.logical_model_id == "jous.text.general.v1"
+            and route.supplier_id == "openai" and route.supplier_native_model_id == "gpt-6.2-sol"
+            and route.underlying_provider == "openai"
+            and pricing.route_id == route.route_id and pricing.route_version == 1
+            and pricing.service_tier == "standard"
+            and pricing.billing_basis == "openai_input_cached_output_reference_v1"
+            and pricing.currency == "USD" and pricing.source_type == "provider_published"
+            and pricing.input_price_per_1m == 2 and pricing.cached_input_price_per_1m == Decimal("0.10")
+            and pricing.output_price_per_1m == 10 and not pricing.provider_fee_applicable
+            and not pricing.gateway_fee_applicable and pricing.fee_basis_verified
+        )
     try:
         source = resolve_source_route(route.logical_model_id, route.route_id)
     except Exception:
@@ -281,6 +296,49 @@ def _economic_funding_check_ast():
     return tuple(signature)
 
 
+def _customer_direct_pricing_check_asts():
+    """Read the additive 0016 CHECK contract as data, without executing DDL."""
+    path = Path(__file__).resolve().parents[4] / "services/api/migrations/versions/0016_customer_direct_reference_pricing.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    assignment = next(node for node in tree.body if isinstance(node, ast.Assign)
+                      and any(isinstance(target, ast.Name) and target.id == "UPGRADE_SQL" for target in node.targets))
+    # Constraint DDL is literal SQL; unrelated policy statements interpolate
+    # the fixed organization predicate and must not be evaluated here.
+    statements = tuple(ast.literal_eval(node) for node in assignment.value.elts
+                       if isinstance(node, ast.Constant) and isinstance(node.value, str))
+    result = {}
+    for statement in statements:
+        match = re.search(r"ADD CONSTRAINT\s+([A-Za-z0-9_]+)\s+CHECK\s*\(", statement, re.IGNORECASE)
+        if not match:
+            continue
+        name, start = match.group(1), match.end()
+        depth, quoted, index = 1, False, start
+        while index < len(statement) and depth:
+            char = statement[index]
+            if quoted:
+                if char == "'":
+                    if index + 1 < len(statement) and statement[index + 1] == "'":
+                        index += 2
+                        continue
+                    quoted = False
+            elif char == "'":
+                quoted = True
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            index += 1
+        if depth or quoted:
+            raise ValueError()
+        expression = statement[start:index - 1]
+        signature = canonical_check_expression(expression, "route_pricing_versions", name,
+                                               route_economics=True)
+        if signature is None:
+            raise ValueError()
+        result[("route_pricing_versions", name)] = tuple(signature)
+    return result
+
+
 @contextmanager
 def _stage(observer, name):
     started = perf_counter()
@@ -330,7 +388,9 @@ async def validate_route_economics_runtime(connection, *, stage_observer=None,
                     raise ValueError()
             with _stage(stage_observer, "ROUTE_ECONOMICS_COLUMNS"):
                 expected_columns = {table: dict(values) for table, values in EXPECTED_COLUMNS.items()}
-                if expected_revision in {ECONOMIC_LEDGER_REVISION, PROVIDER_CONNECTION_SUCCESSOR_REVISION}:
+                if expected_revision == CUSTOMER_DIRECT_REFERENCE_REVISION:
+                    expected_columns["route_pricing_versions"]["cached_input_price_per_1m"] = "numeric(20,12)"
+                if expected_revision in {ECONOMIC_LEDGER_REVISION, PROVIDER_CONNECTION_SUCCESSOR_REVISION, CUSTOMER_DIRECT_REFERENCE_REVISION}:
                     expected_columns["route_decisions"].update({
                         "funding_authority_id": "uuid",
                         "funding_authority_version": "integer",
@@ -346,7 +406,7 @@ async def validate_route_economics_runtime(connection, *, stage_observer=None,
                         expected_type = expected_columns[table][name]
                         expected_not_null = name not in {"provider_request_fee_usd", "gateway_request_fee_usd",
                                                          "funding_authority_id", "funding_authority_version",
-                                                         "funding_authority_digest"}
+                                                         "funding_authority_digest", "cached_input_price_per_1m"}
                         if (sql_type, not_null) != (expected_type, expected_not_null):
                             raise ValueError()
                         if name in {"created_at", "revoked_at"} and "statement_timestamp" not in (default or ""):
@@ -360,7 +420,9 @@ async def validate_route_economics_runtime(connection, *, stage_observer=None,
                         raise ValueError()
                     actual[table].add(name)
                 expected_constraints = {table: set(names) for table, names in EXPECTED_CONSTRAINTS.items()}
-                if expected_revision in {ECONOMIC_LEDGER_REVISION, PROVIDER_CONNECTION_SUCCESSOR_REVISION}:
+                if expected_revision == CUSTOMER_DIRECT_REFERENCE_REVISION:
+                    expected_constraints["route_pricing_versions"].add("ck_route_pricing_cached_reference")
+                if expected_revision in {ECONOMIC_LEDGER_REVISION, PROVIDER_CONNECTION_SUCCESSOR_REVISION, CUSTOMER_DIRECT_REFERENCE_REVISION}:
                     expected_constraints["route_decisions"].update({
                         "fk_route_decisions_funding_authority", "ck_route_decisions_funding_binding"})
                 if actual != expected_constraints:
@@ -380,7 +442,7 @@ async def validate_route_economics_runtime(connection, *, stage_observer=None,
                     ("route_decisions", "fk_route_decisions_task_binding"): ("f", "tasks", ("task_id", "organization_id", "project_id", "actor_user_id", "dispatch_claim_id"), ("id", "organization_id", "project_id", "actor_user_id", "dispatch_claim_id"), "r", "r", False, False),
                     ("route_decisions", "fk_route_decisions_pricing"): ("f", "route_pricing_versions", ("pricing_version_id", "selected_route_id", "selected_route_version", "service_tier", "currency", "billing_basis"), ("pricing_version_id", "route_id", "route_version", "service_tier", "currency", "billing_basis"), "r", "r", False, False),
                 }
-                if expected_revision in {ECONOMIC_LEDGER_REVISION, PROVIDER_CONNECTION_SUCCESSOR_REVISION}:
+                if expected_revision in {ECONOMIC_LEDGER_REVISION, PROVIDER_CONNECTION_SUCCESSOR_REVISION, CUSTOMER_DIRECT_REFERENCE_REVISION}:
                     required_keys[("route_decisions", "fk_route_decisions_funding_authority")] = (
                         "f", "supplier_funding_authorities",
                         ("funding_authority_id", "funding_authority_version", "funding_authority_digest"),
@@ -395,8 +457,10 @@ async def validate_route_economics_runtime(connection, *, stage_observer=None,
                     if not validated or signature is None:
                         raise ValueError()
                     check_expressions[(table, name)] = tuple(signature)
-                expected_checks = _source_check_asts()
-                if expected_revision in {ECONOMIC_LEDGER_REVISION, PROVIDER_CONNECTION_SUCCESSOR_REVISION}:
+                expected_checks = dict(_source_check_asts())
+                if expected_revision == CUSTOMER_DIRECT_REFERENCE_REVISION:
+                    expected_checks.update(_customer_direct_pricing_check_asts())
+                if expected_revision in {ECONOMIC_LEDGER_REVISION, PROVIDER_CONNECTION_SUCCESSOR_REVISION, CUSTOMER_DIRECT_REFERENCE_REVISION}:
                     expected_checks[("route_decisions", "ck_route_decisions_funding_binding")] = _economic_funding_check_ast()
                 if check_expressions != expected_checks:
                     raise ValueError()
@@ -449,6 +513,8 @@ async def validate_route_economics_runtime(connection, *, stage_observer=None,
                                          "selected_route_id","selected_route_version"},
                     "route_pricing_revocations": set(),
                 }
+                if expected_revision == CUSTOMER_DIRECT_REFERENCE_REVISION:
+                    processor_select_columns["route_pricing_versions"].add("cached_input_price_per_1m")
                 if economic_processor:
                     processor_select_columns["route_decisions"].update({
                         "funding_authority_id", "funding_authority_version", "funding_authority_digest"})

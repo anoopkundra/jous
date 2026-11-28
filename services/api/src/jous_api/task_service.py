@@ -93,7 +93,7 @@ class SQLUnit:
         """
         pricing = (await self.session.execute(text("""SELECT
             p.pricing_version_id,p.route_id,p.route_version,p.service_tier,p.currency,
-            p.billing_basis,p.input_price_per_1m,p.output_price_per_1m,
+            p.billing_basis,p.input_price_per_1m,p.cached_input_price_per_1m,p.output_price_per_1m,
             p.provider_fee_applicable,p.provider_request_fee_usd,
             p.gateway_fee_applicable,p.gateway_request_fee_usd,p.fee_basis_verified,
             p.source_type,p.source_evidence_id,p.reviewed_at,p.effective_from,p.valid_until,

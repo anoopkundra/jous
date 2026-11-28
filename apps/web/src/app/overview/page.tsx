@@ -75,8 +75,13 @@ function OverviewContent({ data }: { data: Overview }) {
     </div>}
 
     <section aria-label="Organization economics summary" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
-      <Metric label="Computed cost" value={data.economic_status === "COMPUTED" ? money(data.computed_cost_usd) : "—"}
-        note={data.economic_status === "COMPUTED" ? "Computed from available usage and applicable Jous pricing; this is not a provider invoice amount." : "No complete computed organization total is available."}
+      <Metric label={data.cost_bearer === "CUSTOMER_DIRECT" ? "Jous reference cost" : "Computed cost"}
+        value={data.economic_status === "COMPUTED" ? money(data.computed_cost_usd) : "—"}
+        note={data.economic_status === "COMPUTED"
+          ? data.cost_bearer === "CUSTOMER_DIRECT"
+            ? "Computed from provider-reported usage and qualified provider-published reference rates; not your provider invoice or negotiated cost."
+            : "Computed from available usage and applicable Jous pricing; this is not a provider invoice amount."
+          : "No complete computed organization total is available."}
         featured />
       <Metric label={data.usage_status === "PARTIAL" || data.evidence_truncated ? "Observed tokens" : "Total tokens"}
         value={data.total_tokens === null ? "—" : new Intl.NumberFormat().format(data.total_tokens)}

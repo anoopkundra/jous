@@ -41,7 +41,8 @@ function money(value: string | number) {
   return `$${grouped}${exactFraction ? `.${exactFraction}` : ''}`;
 }
 
-function economicsLabel(state: Economics['economic_status']) {
+function economicsLabel(state: Economics['economic_status'], bearer: Economics['cost_bearer']) {
+  if (state === 'COMPUTED' && bearer === 'CUSTOMER_DIRECT') return 'Jous reference cost';
   if (state === 'COMPUTED') return 'Computed cost';
   if (state === 'NO_EXECUTION') return 'No execution yet';
   if (state === 'NO_EVIDENCE') return 'No economic evidence';
@@ -85,12 +86,14 @@ export function ProjectEconomics({ projectId }: { projectId: string }) {
           {loading ? <p className="text-sm text-slate-500" role="status">Loading project economics…</p>
             : failed || !data ? <p className="text-sm leading-6 text-slate-600" role="status">Project economic evidence is currently unavailable.</p>
               : <>
-                <p className="text-sm font-medium text-slate-600">{economicsLabel(data.economic_status)}</p>
+                <p className="text-sm font-medium text-slate-600">{economicsLabel(data.economic_status, data.cost_bearer)}</p>
                 {data.economic_status === 'COMPUTED' && data.computed_cost_usd !== null
                   ? <p className="mt-1 break-all font-mono text-3xl font-semibold tracking-tight tabular-nums text-slate-950">{money(data.computed_cost_usd)}</p>
                   : <p className="mt-1 text-2xl font-semibold tracking-tight text-slate-400">—</p>}
                 {data.economic_status === 'COMPUTED' && data.computed_cost_usd !== null
-                  ? <p className="mt-2 max-w-2xl text-xs leading-5 text-slate-500">Computed from available usage and the applicable Jous pricing version; this is not a provider invoice amount.</p>
+                  ? <p className="mt-2 max-w-2xl text-xs leading-5 text-slate-500">{data.cost_bearer === 'CUSTOMER_DIRECT'
+                    ? 'Computed from provider-reported usage and qualified provider-published reference rates. This is not your provider invoice or negotiated cost.'
+                    : 'Computed from available usage and the applicable Jous pricing version; this is not a provider invoice amount.'}</p>
                   : <p className="mt-2 max-w-2xl text-xs leading-5 text-slate-500">A dollar amount appears only when current usage and pricing evidence support a complete computed project total.</p>}
               </>}
         </div>

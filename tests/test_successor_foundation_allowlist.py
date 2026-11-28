@@ -102,6 +102,7 @@ def privilege_stages():
     module = ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[]))
     namespace = dict(vars(route)); namespace['stage_observer'] = None
     namespace['economic_processor'] = False
+    namespace['expected_revision'] = route.PROVIDER_CONNECTION_SUCCESSOR_REVISION
     exec(compile(module, '<validator privilege stages>', 'exec'), namespace)
     return namespace['run']
 

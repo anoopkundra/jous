@@ -30,6 +30,29 @@ class DispatchAuthorizationRequest:
 
 
 @dataclass(frozen=True)
+class CustomerDirectDispatchAuthorizationRequest:
+    """Purpose- and connection-bound E1C request; never returns a secret reference."""
+    task_id: UUID
+    organization_id: UUID
+    project_id: UUID
+    actor_user_id: UUID
+    dispatch_claim_id: UUID = field(repr=False)
+    funding_authority_id: UUID
+    funding_authority_version: int
+    funding_authority_digest: bytes = field(repr=False)
+    route_id: str
+    route_version: int
+    provider_connection_id: UUID
+    credential_version: int
+    transmission_authorization_id: UUID
+    transmission_authorization_version: int
+    pricing_version_id: str
+    request_sha256: bytes = field(repr=False)
+    context_sha256: bytes = field(repr=False)
+    admission_evidence_sha256: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
 class DispatchAuthorization:
     authorized: bool
     reason: str
@@ -96,6 +119,85 @@ WHERE t.id=:task_id AND t.organization_id=:organization_id
   AND a.credential_authority_ref IS NOT NULL
   AND pg_catalog.length(pg_catalog.btrim(a.credential_authority_ref)) > 0""")
 
+# This is a separate CUSTOMER_DIRECT branch. The JOUS/JOUS_BORNE statement
+# above remains the unchanged authority for Jous-funded dispatch.
+_AUTHORIZE_CUSTOMER_DIRECT_SQL = text("""SELECT TRUE
+FROM public.tasks t
+JOIN public.route_decisions d
+  ON d.task_id=t.id AND d.organization_id=t.organization_id
+ AND d.project_id=t.project_id AND d.actor_user_id=t.actor_user_id
+ AND d.dispatch_claim_id=t.dispatch_claim_id
+JOIN public.supplier_funding_authorities a
+  ON a.funding_authority_id=d.funding_authority_id
+ AND a.authority_version=d.funding_authority_version
+ AND a.authority_digest=d.funding_authority_digest
+ AND a.route_id=d.selected_route_id AND a.route_version=d.selected_route_version
+JOIN public.route_pricing_versions p
+  ON p.pricing_version_id=d.pricing_version_id AND p.route_id=d.selected_route_id
+ AND p.route_version=d.selected_route_version AND p.service_tier=d.service_tier
+ AND p.currency=d.currency AND p.billing_basis=d.billing_basis
+JOIN public.provider_connections c
+  ON c.id=:provider_connection_id AND c.organization_id=t.organization_id
+JOIN public.provider_data_transmission_authorizations x
+  ON x.id=:transmission_authorization_id AND x.organization_id=t.organization_id
+ AND x.connection_id=c.id
+WHERE t.id=:task_id AND t.organization_id=:organization_id
+  AND t.project_id=:project_id AND t.actor_user_id=:actor_user_id
+  AND t.dispatch_claim_id=:dispatch_claim_id
+  AND t.dispatch_deadline_at > pg_catalog.statement_timestamp()
+  AND d.funding_authority_id=:funding_authority_id
+  AND d.funding_authority_version=:funding_authority_version
+  AND d.funding_authority_digest=:funding_authority_digest
+  AND d.selected_route_id=:route_id AND d.selected_route_version=:route_version
+  AND d.selected_route_id='openai.gpt-6-2-sol.customer-direct.v1'
+  AND d.logical_model_id='jous.text.general.v1'
+  AND t.logical_model_id='jous.text.general.v1'
+  AND t.underlying_provider='openai'
+  AND a.scope='ORGANIZATION' AND a.organization_id=t.organization_id
+  AND a.supplier_id='openai' AND a.account_owner='CUSTOMER'
+  AND a.cost_bearer='CUSTOMER_DIRECT'
+  AND a.effective_at<=pg_catalog.statement_timestamp()
+  AND a.credential_authority_ref=( 'customer-provider-connection:' || c.id::text || ':v' || c.credential_version::text)
+  AND c.provider_id='openai' AND c.authorization_type='API_KEY'
+  AND c.status='ACTIVE' AND c.credential_version=:credential_version
+  AND x.provider_id='openai' AND x.authorization_version=:transmission_authorization_version
+  AND x.allow_input_count AND x.revoked_at IS NULL
+  AND x.policy_version='jous.openai.data-transmission.v1'
+  AND d.pricing_version_id=:pricing_version_id
+  AND p.pricing_status='approved' AND p.source_type='provider_published'
+  AND p.currency='USD' AND p.billing_basis='openai_input_cached_output_reference_v1'
+  AND p.input_price_per_1m=2.000000000000
+  AND p.cached_input_price_per_1m=0.100000000000
+  AND p.output_price_per_1m=10.000000000000
+  AND NOT p.provider_fee_applicable AND NOT p.gateway_fee_applicable
+  AND p.effective_from<=pg_catalog.statement_timestamp()
+  AND pg_catalog.statement_timestamp()<p.valid_until
+  AND NOT EXISTS (SELECT 1 FROM public.route_pricing_revocations r
+                  WHERE r.pricing_version_id=p.pricing_version_id)
+  AND t.token_bound_method='OPENAI_RESPONSES_INPUT_COUNT_V1'
+  AND t.token_bound_evidence->>'connection_id'=c.id::text
+  AND t.token_bound_evidence->>'credential_version'=c.credential_version::text
+  AND t.token_bound_evidence->>'transmission_authorization_id'=x.id::text
+  AND t.token_bound_evidence->>'transmission_authorization_version'=x.authorization_version::text
+  AND t.token_bound_evidence->>'route_id'=d.selected_route_id
+  AND t.token_bound_evidence->>'route_version'=d.selected_route_version::text
+  AND t.token_bound_evidence->>'provider_model_id'='gpt-6.2-sol'
+  AND t.token_bound_evidence->>'logical_capability'='jous.text.general.v1'
+  AND t.token_bound_evidence->>'request_sha256'=encode(:request_sha256,'hex')
+  AND t.token_bound_evidence->>'context_sha256'=encode(:context_sha256,'hex')
+  AND t.request_sha256=:request_sha256 AND t.context_sha256=:context_sha256
+  AND t.token_bound_evidence->>'provider_count' ~ '^(0|[1-9][0-9]{0,4})$'
+  AND (t.token_bound_evidence->>'provider_count')::integer<=31744
+  AND t.request_parameters::jsonb->'admission_authority'->>'context_sha256'=encode(:context_sha256,'hex')
+  AND t.request_parameters::jsonb->'admission_authority'->'context_bound'->>'value'=
+      t.token_bound_evidence->>'provider_count'
+  AND t.request_parameters::jsonb->'admission_authority'->'context_bound'->>'unit'='input_tokens'
+  AND d.snapshot_sha256=pg_catalog.sha256(pg_catalog.convert_to(d.decision_snapshot,'UTF8'))
+  AND d.decision_snapshot::jsonb->>'admission_evidence_sha256'=encode(:admission_evidence_sha256,'hex')
+  AND t.request_parameters::jsonb->'admission_authority'->>'evidence_sha256'=encode(:admission_evidence_sha256,'hex')
+  AND t.token_bound_evidence->>'request_sha256'=encode(:request_sha256,'hex')
+  AND t.token_bound_evidence->>'context_sha256'=encode(:context_sha256,'hex')""")
+
 
 def _valid_request(request: DispatchAuthorizationRequest) -> bool:
     if not isinstance(request, DispatchAuthorizationRequest):
@@ -113,6 +215,23 @@ def _valid_request(request: DispatchAuthorizationRequest) -> bool:
         return False
     return all(type(getattr(request, name)) is str and 0 < len(getattr(request, name).strip()) <= 255
                for name in ("route_id", "supplier_id", "underlying_provider"))
+
+
+def _valid_customer_direct_request(request: CustomerDirectDispatchAuthorizationRequest) -> bool:
+    if not isinstance(request, CustomerDirectDispatchAuthorizationRequest):
+        return False
+    uuid_fields = ("task_id", "organization_id", "project_id", "actor_user_id", "dispatch_claim_id",
+                   "funding_authority_id", "provider_connection_id", "transmission_authorization_id")
+    if any(type(getattr(request, field)) is not UUID for field in uuid_fields):
+        return False
+    if (request.route_id != "openai.gpt-6-2-sol.customer-direct.v1" or request.route_version != 1
+            or request.pricing_version_id == "" or len(request.pricing_version_id) > 255):
+        return False
+    if any(type(getattr(request, field)) is not int or getattr(request, field) < 1 for field in (
+            "funding_authority_version", "credential_version", "transmission_authorization_version")):
+        return False
+    return all(type(getattr(request, field)) is bytes and len(getattr(request, field)) == 32 for field in (
+        "funding_authority_digest", "request_sha256", "context_sha256", "admission_evidence_sha256"))
 
 
 class EconomicDispatchAuthorizer:
@@ -180,6 +299,37 @@ class EconomicDispatchAuthorizer:
                     )
         except Exception:
             # No SQL, URL, driver message, or credential can escape this boundary.
+            return DispatchAuthorization(False, "processor_unavailable")
+
+    async def authorize_customer_direct(
+        self, request: CustomerDirectDispatchAuthorizationRequest,
+    ) -> DispatchAuthorization:
+        """Authorize the exact CUSTOMER_DIRECT decision without resolving credentials."""
+        if not self._configuration_valid or self._engine is None or not _valid_customer_direct_request(request):
+            return DispatchAuthorization(False, "processor_unavailable")
+        params = {name: getattr(request, name) for name in (
+            "task_id", "organization_id", "project_id", "actor_user_id", "dispatch_claim_id",
+            "funding_authority_id", "funding_authority_version", "funding_authority_digest",
+            "route_id", "route_version", "provider_connection_id", "credential_version",
+            "transmission_authorization_id", "transmission_authorization_version", "pricing_version_id",
+            "request_sha256", "context_sha256", "admission_evidence_sha256")}
+        try:
+            async with self._engine.connect() as connection:
+                async with connection.begin():
+                    if await connection.scalar(_ROLE_AUTHORITY_SQL) is not True:
+                        return DispatchAuthorization(False, "processor_unavailable")
+                    await connection.execute(_SET_CLAIM_SQL, {"claim_id": str(request.dispatch_claim_id)})
+                    await connection.execute(text(
+                        "SELECT pg_catalog.set_config('jous.organization_id', :organization_id, true)"),
+                        {"organization_id": str(request.organization_id)})
+                    allowed = await connection.scalar(_AUTHORIZE_CUSTOMER_DIRECT_SQL, params)
+                    if allowed is not True:
+                        return DispatchAuthorization(False, "authority_denied")
+                    # Deliberately no credential authority reference: this branch
+                    # authorizes economics only and cannot resolve a secret.
+                    return DispatchAuthorization(True, "customer_direct_authorized",
+                        None, request.route_id, request.route_version, "openai", "openai")
+        except Exception:
             return DispatchAuthorization(False, "processor_unavailable")
 
     async def dispose(self) -> None:

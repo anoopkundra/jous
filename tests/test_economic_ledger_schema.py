@@ -28,7 +28,7 @@ class EconomicLedgerSchemaTests(unittest.TestCase):
 
     def test_migration_is_single_linear_forward_successor(self):
         scripts = ScriptDirectory.from_config(Config(str(INI)))
-        self.assertEqual(scripts.get_heads(), ["0015_openai_data_transmission"])
+        self.assertEqual(scripts.get_heads(), ["0016_customer_direct_pricing"])
         self.assertEqual((self.migration.revision, self.migration.down_revision),
                          ("0009_economic_ledger_core", "0008_usage_event_acl_hardening"))
         self.assertEqual(len(scripts.get_revisions("heads")), 1)

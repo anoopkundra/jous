@@ -84,9 +84,10 @@ class ProductSchemaTests(unittest.TestCase):
         self.assertEqual(set(executions.indexes),set())
     def test_exact_linear_migration_chain(self):
         scripts=ScriptDirectory.from_config(Config(str(INI)))
-        self.assertEqual(scripts.get_heads(),['0015_openai_data_transmission'])
+        self.assertEqual(scripts.get_heads(),['0016_customer_direct_pricing'])
         revisions=list(scripts.walk_revisions())
         self.assertEqual([(r.revision,r.down_revision) for r in revisions],[
+            ('0016_customer_direct_pricing','0015_openai_data_transmission'),
             ('0015_openai_data_transmission','0014_openai_input_count'),
             ('0014_openai_input_count','0013_provider_neutral_admission'),
             ('0013_provider_neutral_admission','0012_provider_connections'),

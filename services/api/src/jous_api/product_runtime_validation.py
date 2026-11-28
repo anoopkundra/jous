@@ -189,7 +189,7 @@ _ROUTE_ECONOMICS_CHECKS = {
         'ck_route_pricing_version_positive', 'ck_route_pricing_currency',
         'ck_route_pricing_billing', 'ck_route_pricing_rates',
         'ck_route_pricing_provider_fee', 'ck_route_pricing_gateway_fee',
-        'ck_route_pricing_approval', 'ck_route_pricing_source',
+        'ck_route_pricing_cached_reference', 'ck_route_pricing_approval', 'ck_route_pricing_source',
         'ck_route_pricing_evidence')
 } | {
     ('route_pricing_revocations', 'ck_route_pricing_revocation_fields'),

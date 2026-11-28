@@ -77,15 +77,16 @@ class EconomicReceiptDerivationTests(unittest.TestCase):
             self.execution if execution == "default" else execution,
         )
 
-    def authority(self, *, bearer="JOUS_BORNE", scope="JOUS_GLOBAL", owner="JOUS", organization_id=None):
+    def authority(self, *, bearer="JOUS_BORNE", scope="JOUS_GLOBAL", owner="JOUS", organization_id=None,
+                  supplier_id="supplier-a", route_id="route-a", credential_ref="opaque-test-account-ref"):
         authority_id = uuid4()
         effective_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
         payload = {
             "schema_version": "jous.supplier-funding-authority.v1",
             "funding_authority_id": str(authority_id), "authority_version": 1,
             "scope": scope, "organization_id": None if organization_id is None else str(organization_id),
-            "supplier_id": "supplier-a", "route_id": "route-a", "route_version": 1,
-            "credential_authority_ref": "opaque-test-account-ref", "account_owner": owner,
+            "supplier_id": supplier_id, "route_id": route_id, "route_version": 1,
+            "credential_authority_ref": credential_ref, "account_owner": owner,
             "cost_bearer": bearer, "evidence_type": "controlled_fixture",
             "evidence_reference": "fixture:funding-authority-1",
             "effective_at": "2026-01-01T00:00:00.000000Z",
@@ -93,8 +94,8 @@ class EconomicReceiptDerivationTests(unittest.TestCase):
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         digest = hashlib.sha256(canonical.encode("utf-8")).digest()
         return {"funding_authority_id": authority_id, "authority_version": 1, "scope": scope,
-            "organization_id": organization_id, "supplier_id": "supplier-a", "route_id": "route-a",
-            "route_version": 1, "credential_authority_ref": "opaque-test-account-ref",
+            "organization_id": organization_id, "supplier_id": supplier_id, "route_id": route_id,
+            "route_version": 1, "credential_authority_ref": credential_ref,
             "account_owner": owner, "cost_bearer": bearer, "evidence_type": "controlled_fixture",
             "evidence_reference": "fixture:funding-authority-1", "effective_at": effective_at,
             "canonical_evidence": canonical, "authority_digest": digest}
@@ -256,6 +257,58 @@ class EconomicReceiptDerivationTests(unittest.TestCase):
 
         self.assertEqual(self.derive().cost_bearer, "UNKNOWN")
         self.assertIsNone(self.derive().funding_authority_digest)
+
+    def test_customer_direct_openai_reference_cost_uses_distinct_cached_rate(self):
+        connection_id = uuid4()
+        credential_ref = f"customer-provider-connection:{connection_id}:v1"
+        authority = self.authority(
+            bearer="CUSTOMER_DIRECT", scope="ORGANIZATION", owner="CUSTOMER",
+            organization_id=self.usage["organization_id"], supplier_id="openai",
+            route_id="openai.gpt-6-2-sol.customer-direct.v1", credential_ref=credential_ref)
+        usage = {**self.usage, "supplier_id": "openai", "route_id": authority["route_id"],
+                 "input_tokens": 11, "cached_input_tokens": 8, "output_tokens": 7}
+        decision = {**self.bind_authority(authority), "selected_route_id": authority["route_id"],
+                    "pricing_version_id": "openai-reference-v1",
+                    "billing_basis": "openai_input_cached_output_reference_v1"}
+        execution = {**self.execution, "request_started_at": datetime(2026, 1, 2, tzinfo=timezone.utc),
+                     "credential_authority_ref": credential_ref}
+        pricing = {**self.pricing, "pricing_version_id": "openai-reference-v1",
+                   "route_id": authority["route_id"],
+                   "billing_basis": "openai_input_cached_output_reference_v1",
+                   "input_price_per_1m": Decimal("2"), "cached_input_price_per_1m": Decimal("0.1"),
+                   "output_price_per_1m": Decimal("10"), "provider_fee_applicable": False,
+                   "provider_request_fee_usd": None, "gateway_fee_applicable": False,
+                   "gateway_request_fee_usd": None, "source_type": "provider_published"}
+        candidate = self.derive(usage, decision, pricing, authority, execution)
+        self.assertEqual(candidate.assessment_status, "COMPUTED")
+        self.assertEqual(candidate.calculation_version, "jous.provider-reference-cost.v1")
+        self.assertEqual(candidate.cost_bearer, "CUSTOMER_DIRECT")
+        self.assertEqual(candidate.provider_usage_cost_usd, Decimal("0.000076800000000000"))
+        self.assertEqual(candidate.computed_usage_cost_usd, Decimal("0.000076800000000000"))
+        self.assertEqual(candidate.provider_request_fee_usd, Decimal("0E-18"))
+        from jous_api.economic_ledger_posting import _ineligible
+        self.assertEqual(_ineligible({
+            "assessment_status": candidate.assessment_status, "cost_bearer": candidate.cost_bearer,
+            "computed_usage_cost_usd": candidate.computed_usage_cost_usd, "currency": candidate.currency,
+            "canonical_digest": candidate.pricing_snapshot_sha256,
+        }), "COST_BEARER_CUSTOMER_DIRECT")
+
+    def test_customer_direct_missing_or_impossible_cached_usage_never_fabricates_cost(self):
+        authority = self.authority(
+            bearer="CUSTOMER_DIRECT", scope="ORGANIZATION", owner="CUSTOMER",
+            organization_id=self.usage["organization_id"])
+        decision = self.bind_authority(authority)
+        execution = {**self.execution, "request_started_at": datetime(2026, 1, 2, tzinfo=timezone.utc),
+                     "credential_authority_ref": authority["credential_authority_ref"]}
+        pricing = {**self.pricing, "billing_basis": "openai_input_cached_output_reference_v1",
+                   "cached_input_price_per_1m": Decimal("0.1")}
+        missing = self.derive({**self.usage, "cached_input_tokens": None},
+                              decision, pricing, authority, execution)
+        self.assertEqual(missing.assessment_status, "INCOMPLETE_USAGE")
+        self.assertIsNone(missing.computed_usage_cost_usd)
+        with self.assertRaises(EconomicReceiptDerivationError):
+            self.derive({**self.usage, "cached_input_tokens": 12},
+                        decision, pricing, authority, execution)
 
     def test_funding_authority_scope_route_digest_and_version_are_verified(self):
         authority = self.authority(scope="ORGANIZATION", owner="CUSTOMER",

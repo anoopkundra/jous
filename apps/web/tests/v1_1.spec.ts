@@ -295,6 +295,25 @@ test("complete computed project evidence shows provenance and executed supply on
   await expect(page.getByText(/Savings|Rewards|Reconciled cost|Customer price|Provider-reported cost/)).toHaveCount(0);
 });
 
+test("customer-direct computed economics is labeled as Jous reference cost", async ({ page }) => {
+  economics = { project_id: projectId, task_count: 1, execution_count: 1, usage_status: 'AVAILABLE',
+    usage_event_count: 1, input_tokens: 10, output_tokens: 2, total_tokens: 12,
+    economic_status: 'COMPUTED', computed_cost_usd: '0.000012', cost_bearer: 'CUSTOMER_DIRECT',
+    receipt_count: 1, executed_supply: [{ logical_model_id: 'jous.text.general.v1',
+      supplier_id: 'openai', underlying_provider: 'openai', reported_provider_id: 'openai',
+      route_id: 'openai.gpt-6-2-sol.customer-direct.v1', execution_count: 1 }] };
+  overview = { ...overview, execution_count: 1, usage_status: 'AVAILABLE', input_tokens: 10,
+    output_tokens: 2, total_tokens: 12, economic_status: 'COMPUTED',
+    computed_cost_usd: '0.000012', cost_bearer: 'CUSTOMER_DIRECT' };
+  await login(page); await page.getByLabel("Project name").fill("My First Project");
+  await page.getByRole("button", { name: "Create project", exact: true }).click();
+  await expect(page.getByText("Jous reference cost")).toBeVisible();
+  await expect(page.getByText(/not your provider invoice or negotiated cost/)).toBeVisible();
+  await page.goto("/overview");
+  await expect(page.getByText("Jous reference cost")).toBeVisible();
+  await expect(page.getByText(/not your provider invoice or negotiated cost/)).toBeVisible();
+});
+
 async function fixtureSession(page: Page, expired = false, kid = "offline-v1-1-stable") {
   const session = { access_token: token(kid, expired), refresh_token: "offline-refresh-only", token_type: "bearer", expires_in: 3600, expires_at: Math.floor(Date.now() / 1000) + (expired ? -3600 : 3600), user: { id: uid } };
   await page.context().addCookies([{ name: "sb-127-auth-token", value: "base64-" + Buffer.from(JSON.stringify(session)).toString("base64url"), url: base, sameSite: "Lax" }]);

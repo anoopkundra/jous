@@ -23,6 +23,7 @@ from .usage_event_models import usage_events
 
 ECONOMIC_POLICY_VERSION = "jous.economic-assessment.v1"
 CALCULATION_VERSION = "jous.token-cost.v1"
+REFERENCE_CALCULATION_VERSION = "jous.provider-reference-cost.v1"
 TREATMENT_POLICY_VERSION = "jous.cost-bearer.v1"
 TREATMENT_POLICY = {
     "schema_version": TREATMENT_POLICY_VERSION,
@@ -42,7 +43,7 @@ _MONEY_QUANTUM = Decimal("0.000000000000000001")
 _RATE_DENOMINATOR = Decimal(1_000_000)
 _PRICING_FIELDS = (
     "pricing_version_id", "route_id", "route_version", "service_tier", "currency",
-    "billing_basis", "input_price_per_1m", "output_price_per_1m",
+    "billing_basis", "input_price_per_1m", "cached_input_price_per_1m", "output_price_per_1m",
     "provider_fee_applicable", "provider_request_fee_usd", "gateway_fee_applicable",
     "gateway_request_fee_usd", "fee_basis_verified", "source_type", "source_evidence_id",
     "reviewed_at", "effective_from", "valid_until",
@@ -57,7 +58,7 @@ _FUNDING_AUTHORITY_SQL = text("""SELECT funding_authority_id,authority_version,s
  FROM public.supplier_funding_authorities
  WHERE funding_authority_id=:funding_authority_id AND authority_version=:authority_version""")
 _PRICING_SQL = text("""SELECT pricing_version_id,route_id,route_version,service_tier,currency,
- billing_basis,input_price_per_1m,output_price_per_1m,provider_fee_applicable,
+ billing_basis,input_price_per_1m,cached_input_price_per_1m,output_price_per_1m,provider_fee_applicable,
  provider_request_fee_usd,gateway_fee_applicable,gateway_request_fee_usd,
  fee_basis_verified,source_type,source_evidence_id,reviewed_at,effective_from,
  valid_until,pricing_status FROM public.route_pricing_versions
@@ -163,8 +164,8 @@ def _numeric_50_18(value: Decimal, field: str) -> Decimal:
 def _pricing_snapshot(pricing: Mapping[str, Any]) -> tuple[str, bytes]:
     payload: dict[str, Any] = {"schema_version": "jous.route-pricing.v1"}
     for name in _PRICING_FIELDS:
-        value = pricing[name]
-        if name in {"input_price_per_1m", "output_price_per_1m",
+        value = pricing.get(name)
+        if name in {"input_price_per_1m", "cached_input_price_per_1m", "output_price_per_1m",
                     "provider_request_fee_usd", "gateway_request_fee_usd"}:
             payload[name] = None if value is None else format(_decimal(value, name), "f")
         elif name in {"reviewed_at", "effective_from", "valid_until"}:
@@ -341,6 +342,7 @@ def derive_economic_receipt_candidate(
                 provider_raw = pricing.get("provider_request_fee_usd")
                 gateway_raw = pricing.get("gateway_request_fee_usd")
                 input_rate = pricing.get("input_price_per_1m")
+                cached_input_rate = pricing.get("cached_input_price_per_1m")
                 output_rate = pricing.get("output_price_per_1m")
                 if (type(provider_applicable) is not bool or type(gateway_applicable) is not bool
                         or input_rate is None or output_rate is None
@@ -350,18 +352,34 @@ def derive_economic_receipt_candidate(
                         or (not gateway_applicable and gateway_raw is not None)):
                     assessment_status = "MISSING_PRICING"
                 else:
-                    with localcontext() as context:
-                        context.prec = 100
-                        input_cost = Decimal(tokens[0]) * _decimal(input_rate, "input price") / _RATE_DENOMINATOR
-                        output_cost = Decimal(tokens[1]) * _decimal(output_rate, "output price") / _RATE_DENOMINATOR
-                        provider_usage = _numeric_50_18(input_cost + output_cost, "provider usage")
-                        provider_fee = (_numeric_50_18(_decimal(provider_raw, "provider fee"), "provider fee")
-                                        if provider_applicable else Decimal(0).quantize(_MONEY_QUANTUM))
-                        gateway_fee = (_numeric_50_18(_decimal(gateway_raw, "gateway fee"), "gateway fee")
-                                       if gateway_applicable else Decimal(0).quantize(_MONEY_QUANTUM))
-                        total = _numeric_50_18(provider_usage + provider_fee + gateway_fee, "computed cost")
                     assessment_status = "COMPUTED"
-                    snapshot_text, snapshot_digest = _pricing_snapshot(pricing)
+                    basis = pricing.get("billing_basis")
+                    cached_tokens = usage.get("cached_input_tokens")
+                    if basis == "openai_input_cached_output_reference_v1":
+                        if cached_input_rate is None:
+                            assessment_status = "MISSING_PRICING"
+                        elif cached_tokens is None:
+                            assessment_status = "INCOMPLETE_USAGE"
+                        elif type(cached_tokens) is not int or not 0 <= cached_tokens <= tokens[0]:
+                            raise EconomicReceiptDerivationError("Cached input usage is inconsistent")
+                    if assessment_status not in {"MISSING_PRICING", "INCOMPLETE_USAGE"}:
+                        with localcontext() as context:
+                            context.prec = 100
+                            if basis == "openai_input_cached_output_reference_v1":
+                                uncached = tokens[0] - cached_tokens
+                                input_cost = (Decimal(uncached) * _decimal(input_rate, "input price") +
+                                              Decimal(cached_tokens) * _decimal(cached_input_rate, "cached input price")) / _RATE_DENOMINATOR
+                            else:
+                                input_cost = Decimal(tokens[0]) * _decimal(input_rate, "input price") / _RATE_DENOMINATOR
+                            output_cost = Decimal(tokens[1]) * _decimal(output_rate, "output price") / _RATE_DENOMINATOR
+                            provider_usage = _numeric_50_18(input_cost + output_cost, "provider usage")
+                            provider_fee = (_numeric_50_18(_decimal(provider_raw, "provider fee"), "provider fee")
+                                            if provider_applicable else Decimal(0).quantize(_MONEY_QUANTUM))
+                            gateway_fee = (_numeric_50_18(_decimal(gateway_raw, "gateway fee"), "gateway fee")
+                                           if gateway_applicable else Decimal(0).quantize(_MONEY_QUANTUM))
+                            total = _numeric_50_18(provider_usage + provider_fee + gateway_fee, "computed cost")
+                        assessment_status = "COMPUTED"
+                        snapshot_text, snapshot_digest = _pricing_snapshot(pricing)
     else:
         raise EconomicReceiptDerivationError("Unsupported persisted UsageEvent status")
 
@@ -374,7 +392,9 @@ def derive_economic_receipt_candidate(
         dispatch_claim_id=usage["dispatch_claim_id"], execution_id=usage["execution_id"],
         usage_event_id=usage["usage_event_id"], route_decision_id=decision_id,
         pricing_version_id=pricing_id, economic_policy_version=ECONOMIC_POLICY_VERSION,
-        treatment_policy_digest=TREATMENT_POLICY_DIGEST, calculation_version=CALCULATION_VERSION,
+        treatment_policy_digest=TREATMENT_POLICY_DIGEST,
+        calculation_version=(REFERENCE_CALCULATION_VERSION if cost_bearer == "CUSTOMER_DIRECT"
+                             else CALCULATION_VERSION),
         assessment_status=assessment_status, cost_bearer=cost_bearer, currency="USD",
         funding_authority_id=funding_authority_id,
         funding_authority_version=funding_authority_version,
@@ -389,7 +409,7 @@ def derive_economic_receipt_candidate(
 async def _load_candidate(session: AsyncSession, usage_event_id: UUID) -> EconomicReceiptCandidate:
     usage_stmt = select(*(usage_events.c[name] for name in (
         "usage_event_id", "organization_id", "project_id", "actor_user_id", "task_id",
-        "dispatch_claim_id", "execution_id", "route_decision_id", "supplier_id", "input_tokens", "output_tokens",
+        "dispatch_claim_id", "execution_id", "route_decision_id", "supplier_id", "input_tokens", "cached_input_tokens", "output_tokens",
         "usage_status", "evidence_sha256", "observed_at"))).where(
             usage_events.c.usage_event_id == usage_event_id)
     usage_row = (await session.execute(usage_stmt)).mappings().one_or_none()
@@ -425,7 +445,9 @@ async def _load_candidate(session: AsyncSession, usage_event_id: UUID) -> Econom
         "usage_event_id": usage["usage_event_id"],
         "economic_policy_version": ECONOMIC_POLICY_VERSION,
         "treatment_policy_digest": TREATMENT_POLICY_DIGEST,
-        "calculation_version": CALCULATION_VERSION,
+        "calculation_version": (REFERENCE_CALCULATION_VERSION if funding_authority is not None and
+                                funding_authority.get("cost_bearer") == "CUSTOMER_DIRECT"
+                                else CALCULATION_VERSION),
         "pricing_version_id": None if decision is None else decision["pricing_version_id"],
         "funding_authority_digest": None if decision is None else decision["funding_authority_digest"],
     })).scalar_one()

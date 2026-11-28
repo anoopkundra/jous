@@ -100,6 +100,7 @@ def _pricing(row: Mapping[str, Any] | None) -> PricingVersion | None:
         provider_fee_applicable=bool(row["provider_fee_applicable"]),
         gateway_fee_applicable=bool(row["gateway_fee_applicable"]),
         revoked=bool(row["revoked"]),
+        cached_input_price_per_1m=row.get("cached_input_price_per_1m"),
     )
 
 

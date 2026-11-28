@@ -5,7 +5,7 @@ from .database import DatabaseUnavailable
 from .usage_event_validation import validate_economic_usage_event_runtime
 
 
-REVISION = "0015_openai_data_transmission"
+REVISION = "0016_customer_direct_pricing"
 _RELATIONS = text("""SELECT c.relname::text,pg_catalog.pg_get_userbyid(c.relowner)::text,c.relkind::text,
  c.relrowsecurity,c.relforcerowsecurity FROM pg_catalog.pg_class c
  JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
@@ -90,14 +90,21 @@ async def validate_provider_connection_catalog(connection):
             "jous_provider_connections_update", "jous_provider_connection_events_insert",
             "jous_provider_transmission_select", "jous_provider_transmission_insert",
             "jous_provider_transmission_revoke",
+            "jous_provider_connections_processor_select",
+            "jous_provider_transmission_processor_select",
         }:
             raise ValueError()
         for table, name, command, permissive, roles, using, check in policies:
-            if not permissive or roles != ["jous_runtime"]:
+            processor_policy = name in {"jous_provider_connections_processor_select",
+                                        "jous_provider_transmission_processor_select"}
+            if not permissive or roles != (["jous_economic_processor"] if processor_policy else ["jous_runtime"]):
                 raise ValueError()
             expression = (using or "") + " " + (check or "")
             compact = expression.replace("::text", "").replace(" ", "")
-            if "jous.organization_id" not in compact:
+            if processor_policy:
+                if command != "r" or not using or check is not None or "current_setting('jous.organization_id'" not in compact:
+                    raise ValueError()
+            elif "jous.organization_id" not in compact:
                 raise ValueError()
             if name == "jous_provider_connections_select" and (command != "r" or not using or check is not None):
                 raise ValueError()
@@ -127,6 +134,18 @@ async def validate_provider_connection_catalog(connection):
         if len(privileges) != (len(_CONNECTION_COLUMNS) + len(_EVENT_COLUMNS) + len(_TRANSMISSION_COLUMNS)) * 6 * 4:
             raise ValueError()
         for table, column, role, privilege, column_grant, table_grant in privileges:
+            if role == "jous_economic_processor":
+                allowed_processor_select = (
+                    table == "provider_connections" and column in
+                    {"id", "organization_id", "provider_id", "authorization_type", "status", "credential_version"}
+                ) or (
+                    table == "provider_data_transmission_authorizations" and column in
+                    {"id", "organization_id", "connection_id", "provider_id", "authorization_version",
+                     "allow_input_count", "allow_responses_execution", "policy_version", "revoked_at"}
+                )
+                if column_grant is not (privilege == "SELECT" and allowed_processor_select) or table_grant:
+                    raise ValueError()
+                continue
             if role != "jous_runtime":
                 if column_grant or table_grant:
                     raise ValueError()
@@ -146,12 +165,14 @@ async def validate_provider_connection_catalog(connection):
           SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace,
           LATERAL pg_catalog.aclexplode(COALESCE(c.relacl,pg_catalog.acldefault('r',c.relowner))) a
           WHERE n.nspname='public' AND c.relname IN ('provider_connections','provider_connection_events','provider_data_transmission_authorizations')
-          AND a.grantee NOT IN (c.relowner,(SELECT oid FROM pg_catalog.pg_roles WHERE rolname='jous_runtime')))
+          AND a.grantee NOT IN (c.relowner,(SELECT oid FROM pg_catalog.pg_roles WHERE rolname='jous_runtime'),
+            (SELECT oid FROM pg_catalog.pg_roles WHERE rolname='jous_economic_processor')))
           OR EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
           JOIN pg_catalog.pg_attribute x ON x.attrelid=c.oid,
           LATERAL pg_catalog.aclexplode(x.attacl) a WHERE n.nspname='public'
           AND c.relname IN ('provider_connections','provider_connection_events','provider_data_transmission_authorizations') AND
-          (a.is_grantable OR a.grantee NOT IN (c.relowner,(SELECT oid FROM pg_catalog.pg_roles WHERE rolname='jous_runtime'))))"""))
+          (a.is_grantable OR a.grantee NOT IN (c.relowner,(SELECT oid FROM pg_catalog.pg_roles WHERE rolname='jous_runtime'),
+            (SELECT oid FROM pg_catalog.pg_roles WHERE rolname='jous_economic_processor'))))"""))
         if unsafe_acl is not False:
             raise ValueError()
     except Exception:

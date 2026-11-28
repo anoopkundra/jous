@@ -232,6 +232,7 @@ class PricingVersion:
     provider_fee_applicable: bool = True
     gateway_fee_applicable: bool = True
     revoked: bool = False
+    cached_input_price_per_1m: Decimal | str | int | None = None
 
     def __post_init__(self):
         for field in ("pricing_version_id", "route_id", "service_tier", "source_evidence_id"):
@@ -240,6 +241,9 @@ class PricingVersion:
             raise ContractError("Invalid pricing route version")
         object.__setattr__(self, "input_price_per_1m", _decimal(self.input_price_per_1m, "input price"))
         object.__setattr__(self, "output_price_per_1m", _decimal(self.output_price_per_1m, "output price"))
+        if self.cached_input_price_per_1m is not None:
+            object.__setattr__(self, "cached_input_price_per_1m",
+                               _decimal(self.cached_input_price_per_1m, "cached input price"))
         for field in ("provider_request_fee", "gateway_request_fee"):
             value = getattr(self, field)
             if value is not None:
@@ -258,8 +262,19 @@ class PricingVersion:
             raise ContractError("Invalid pricing source type")
         if self.status not in {"pending", "approved"}:
             raise ContractError("Invalid pricing status")
-        if self.billing_basis != "input_output_tokens_plus_request_fees_v1":
+        if self.billing_basis not in {
+            "input_output_tokens_plus_request_fees_v1",
+            "openai_input_cached_output_reference_v1",
+        }:
             raise ContractError("Unsupported billing basis")
+        if self.billing_basis == "openai_input_cached_output_reference_v1":
+            if (self.route_id != "openai.gpt-6-2-sol.customer-direct.v1"
+                    or self.route_version != 1 or self.source_type != "provider_published"
+                    or self.cached_input_price_per_1m is None
+                    or self.provider_fee_applicable or self.gateway_fee_applicable):
+                raise ContractError("Invalid OpenAI reference pricing contract")
+        elif self.cached_input_price_per_1m is not None:
+            raise ContractError("Cached input rate requires its registered billing basis")
         if type(self.revoked) is not bool:
             raise ContractError("Invalid revocation status")
         if type(self.fee_basis_verified) is not bool:
@@ -600,6 +615,9 @@ def evaluate_route(
         ):
             economic.append(ReasonCode.BILLING_BASIS_UNRESOLVED.value)
         if not economic:
+            # Before execution, cached-token usage is unknown. Price the full
+            # admitted input bound at the uncached rate: a conservative upper
+            # reference estimate, never a fabricated cached-token discount.
             estimate = effective_cost(quantity_value, output_allowance, pricing.input_price_per_1m,
                                       pricing.output_price_per_1m, fee)
 

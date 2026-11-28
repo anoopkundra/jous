@@ -309,7 +309,7 @@ class OpenAIInputCountTests(unittest.IsolatedAsyncioTestCase):
         binding = CustomerDirectQualificationBinding(
             self.organization_id, route.route_id, route.route_version, route.logical_capability,
             self.connection.id, "openai", route.provider_model_id, "API_KEY", 3,
-            self.transmission.id, 1, None, b"e" * 32)
+            self.transmission.id, 1, None, b"e" * 32, b"r" * 32, b"c" * 32)
         self.assertEqual(binding.cost_bearer, "CUSTOMER_DIRECT")
         self.assertEqual(binding.account_owner, "CUSTOMER")
         self.assertIsNone(binding.supplier_payable)
