@@ -62,6 +62,7 @@ class ProductApiTests(unittest.IsolatedAsyncioTestCase):
         self.usage_id = uuid4()
         self.source_rows = [{
             "task_id": uuid4(), "execution_id": uuid4(), "execution_status": "succeeded",
+            "dispatch_started_at": datetime.now(timezone.utc),
             "usage_event_id": self.usage_id, "usage_status": "AVAILABLE",
             "input_tokens": 12, "output_tokens": 4, "total_tokens": 16,
             "logical_model_id": "jous.text.general.v1", "supplier_id": "supplier",
@@ -148,3 +149,74 @@ class ProductApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 422)
         self.projects.read.assert_not_awaited()
         self.processor.read_project_economics.assert_not_awaited()
+
+    async def test_overview_uses_server_organization_and_bounded_scoped_processor_pairs(self):
+        from jous_api.organization_overview import (
+            OVERVIEW_COUNTS_SQL, OVERVIEW_EVIDENCE_SQL, OVERVIEW_PROJECTS_SQL,
+        )
+        project = uuid4()
+        row = {**self.source_rows[0], "project_id": project}
+        created = datetime.now(timezone.utc)
+        self.projects.organization.return_value = SimpleNamespace(organization_id=self.org)
+        self.projects.permissions = SimpleNamespace(authorize=AsyncMock())
+        self.processor.read_organization_economics.return_value = [{
+            "project_id": project, "usage_event_id": self.usage_id,
+            "assessment_status": "COMPUTED", "computed_usage_cost_usd": Decimal("0.25"),
+            "cost_bearer": "CUSTOMER_DIRECT",
+        }]
+
+        async def execute(statement, params):
+            sql = str(statement)
+            if statement is OVERVIEW_COUNTS_SQL:
+                return SimpleNamespace(mappings=lambda: SimpleNamespace(one=lambda: {
+                    "project_count": 1, "task_count": 1, "execution_count": 1}))
+            if statement is OVERVIEW_PROJECTS_SQL:
+                return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: [{
+                    "project_id": project, "project_name": "Project One", "created_at": created,
+                }]))
+            if statement is OVERVIEW_EVIDENCE_SQL:
+                return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: [row]))
+            raise AssertionError(sql)
+
+        self.projects.session.execute = AsyncMock(side_effect=execute)
+        status, value, _ = await call(self.app, "/api/overview",
+                                      headers=[(b"x-organization-id", str(uuid4()).encode())])
+        self.assertEqual(status, 200)
+        self.assertEqual(value["project_count"], 1)
+        self.assertEqual(value["computed_cost_usd"], "0.25")
+        self.assertEqual(value["cost_bearer"], "CUSTOMER_DIRECT")
+        self.assertEqual(value["recent_projects"][0]["project_name"], "Project One")
+        self.assertNotIn("organization_id", value)
+        self.assertNotIn("credential_authority_ref", value)
+        self.assertNotIn("pricing_snapshot_canonical", value)
+        self.projects.permissions.authorize.assert_awaited_once()
+        self.assertEqual(self.projects.permissions.authorize.await_args.args[0].organization_id, self.org)
+        self.processor.read_organization_economics.assert_awaited_once_with(
+            self.org, [(project, self.usage_id)])
+        query_calls = self.projects.session.execute.await_args_list
+        self.assertEqual(len(query_calls), 3)
+        self.assertEqual(query_calls[0].args[1], {
+            "organization_id": self.org, "project_limit": 101,
+            "task_limit": 501, "execution_limit": 501,
+        })
+        self.assertEqual(query_calls[1].args[1], {"organization_id": self.org, "limit": 101})
+        self.assertEqual(query_calls[2].args[1], {
+            "organization_id": self.org, "project_ids": [project], "limit": 1001,
+        })
+
+    async def test_unauthorized_overview_never_reaches_processor_and_tenant_query_is_rejected(self):
+        self.projects.organization.side_effect = AccessDenied()
+        status, value, _ = await call(self.app, "/api/overview")
+        self.assertEqual(status, 404)
+        self.processor.read_organization_economics.assert_not_awaited()
+        self.projects.session.execute.assert_not_awaited()
+        status, _, _ = await call(self.app, "/api/overview", query="organization_id=" + str(uuid4()))
+        self.assertEqual(status, 422)
+        self.projects.organization.assert_awaited_once()
+        self.processor.read_organization_economics.assert_not_awaited()
+
+    async def test_overview_requires_verified_identity(self):
+        status, _, _ = await call(self.app, "/api/overview", token=None)
+        self.assertEqual(status, 401)
+        self.projects.organization.assert_not_awaited()
+        self.processor.read_organization_economics.assert_not_awaited()

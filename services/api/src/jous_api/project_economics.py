@@ -14,6 +14,7 @@ from sqlalchemy import text
 # project and still binds both trusted scope identifiers explicitly.
 PROJECT_EXECUTION_EVIDENCE_SQL = text("""
 SELECT t.id AS task_id, e.id AS execution_id, e.status AS execution_status,
+       e.request_started_at AS dispatch_started_at,
        u.usage_event_id, u.usage_status, u.input_tokens, u.output_tokens,
        u.total_tokens, u.logical_model_id, u.supplier_id,
        u.underlying_provider, u.reported_provider_id, u.route_id
@@ -64,10 +65,10 @@ def _sum_present(values: list[int | None]) -> int | None:
     return sum(known) if known else None
 
 
-def summarize_project_economics(
-    rows: list[Mapping[str, Any]], receipts: list[Mapping[str, Any]], project_id: UUID,
+def summarize_economic_evidence(
+    rows: list[Mapping[str, Any]], receipts: list[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Map current evidence rows to a strict, customer-safe aggregate."""
+    """Apply the shared completeness, supersession and cost rules to evidence."""
     task_ids = {row["task_id"] for row in rows}
     executions: dict[UUID, Mapping[str, Any]] = {}
     for row in rows:
@@ -88,7 +89,11 @@ def summarize_project_economics(
         usage_status = "UNAVAILABLE"
 
     mixes: dict[tuple[Any, ...], int] = defaultdict(int)
+    # Route/model fields can be present for a known pre-dispatch rejection.
+    # Such a task is not evidence that a supplier actually served execution.
     for row in usage_rows:
+        if row.get("dispatch_started_at") is None:
+            continue
         key = (row["logical_model_id"], row["supplier_id"], row["underlying_provider"],
                row["reported_provider_id"], row["route_id"])
         mixes[key] += 1
@@ -131,7 +136,6 @@ def summarize_project_economics(
             cost_bearer = candidate if candidate in {"JOUS_BORNE", "CUSTOMER_DIRECT"} else None
 
     return {
-        "project_id": project_id,
         "task_count": len(task_ids),
         "execution_count": execution_count,
         "usage_status": usage_status,
@@ -150,3 +154,10 @@ def summarize_project_economics(
             for key, count in sorted(mixes.items(), key=lambda item: tuple(str(x or "") for x in item[0]))
         ],
     }
+
+
+def summarize_project_economics(
+    rows: list[Mapping[str, Any]], receipts: list[Mapping[str, Any]], project_id: UUID,
+) -> dict[str, Any]:
+    """Map current evidence rows to the strict project customer projection."""
+    return {"project_id": project_id, **summarize_economic_evidence(rows, receipts)}

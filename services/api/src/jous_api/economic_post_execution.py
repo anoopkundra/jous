@@ -20,6 +20,7 @@ from .economic_dispatch_authorization import _ROLE_AUTHORITY_SQL
 from .economic_ledger_posting import post_economic_receipt
 from .economic_receipts import derive_and_persist_economic_receipt
 from .project_economics import CURRENT_PROJECT_RECEIPTS_SQL
+from .organization_overview import MAX_RECEIPTS, ORGANIZATION_CURRENT_RECEIPTS_SQL
 
 
 MAX_RECOVERY_PAGE = 100
@@ -177,6 +178,39 @@ class EconomicPostExecutionProcessor:
                     } for row in rows]
         except Exception:
             # Keep SQL, connection, and raw row details inside processor authority.
+            return None
+
+    async def read_organization_economics(
+        self, organization_id: UUID, scopes: list[tuple[UUID, UUID]],
+    ) -> list[dict[str, Any]] | None:
+        """Read current receipts for bounded trusted (project, usage) pairs only."""
+        if (not isinstance(organization_id, UUID) or not isinstance(scopes, list)
+                or len(scopes) > MAX_RECEIPTS
+                or any(not isinstance(pair, tuple) or len(pair) != 2
+                       or not isinstance(pair[0], UUID) or not isinstance(pair[1], UUID)
+                       for pair in scopes)
+                or self._sessions is None):
+            return None
+        if not scopes:
+            return []
+        try:
+            async with asyncio.timeout(self._timeout):
+                if not await self._processor_available():
+                    return None
+                async with self._sessions() as session:
+                    rows = (await session.execute(ORGANIZATION_CURRENT_RECEIPTS_SQL, {
+                        "organization_id": organization_id,
+                        "project_ids": [pair[0] for pair in scopes],
+                        "usage_event_ids": [pair[1] for pair in scopes],
+                    })).mappings().all()
+                    return [{
+                        "project_id": row["project_id"],
+                        "usage_event_id": row["usage_event_id"],
+                        "assessment_status": row["assessment_status"],
+                        "computed_usage_cost_usd": row["computed_usage_cost_usd"],
+                        "cost_bearer": row["cost_bearer"],
+                    } for row in rows]
+        except Exception:
             return None
 
     async def recover(

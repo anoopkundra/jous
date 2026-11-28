@@ -22,6 +22,8 @@ let auth: http.Server; let api: http.Server; let web: ChildProcess;
 let projects: { id: string; name: string; description: string | null; status: string; created_at: string; updated_at: string }[] = [];
 type EconomicsFixture = { project_id: string; task_count: number; execution_count: number; usage_status: 'AVAILABLE' | 'PARTIAL' | 'UNAVAILABLE'; usage_event_count: number; input_tokens: number | null; output_tokens: number | null; total_tokens: number | null; economic_status: 'NO_EXECUTION' | 'NO_EVIDENCE' | 'INCOMPLETE' | 'UNAVAILABLE' | 'MISSING_PRICING' | 'COMPUTED' | 'PARTIAL'; computed_cost_usd: string | null; cost_bearer: 'JOUS_BORNE' | 'CUSTOMER_DIRECT' | null; receipt_count: number; executed_supply: { logical_model_id: string; supplier_id: string; underlying_provider: string; reported_provider_id: string | null; route_id: string | null; execution_count: number }[] };
 let economics: EconomicsFixture;
+type OverviewFixture = { project_count: number; projects_truncated: boolean; task_count: number; tasks_truncated: boolean; execution_count: number; executions_truncated: boolean; usage_status: 'AVAILABLE' | 'PARTIAL' | 'UNAVAILABLE'; input_tokens: number | null; output_tokens: number | null; total_tokens: number | null; economic_status: 'NO_EXECUTION' | 'NO_EVIDENCE' | 'INCOMPLETE' | 'UNAVAILABLE' | 'COMPUTED' | 'PARTIAL'; computed_cost_usd: string | null; cost_bearer: 'JOUS_BORNE' | 'CUSTOMER_DIRECT' | null; evidence_truncated: boolean; models_truncated: boolean; providers_truncated: boolean; model_mix: { logical_model_id: string; execution_count: number }[]; provider_mix: { supplier_id: string; underlying_provider: string; reported_provider_id: string | null; execution_count: number }[]; recent_projects: { project_id: string; project_name: string; created_at: string }[] };
+let overview: OverviewFixture;
 let observations: { method: string; url: string; headers: http.IncomingHttpHeaders; body: string }[] = [];
 function token(kid = "offline-v1-1-stable", expired = false) {
   const now = Math.floor(Date.now() / 1000);
@@ -62,6 +64,7 @@ test.beforeAll(async () => {
     if (rejectIdentity) return json(res, 401, { error: { message: "internal_fixture_unmapped_disabled" } });
     const taskBase = "/api/projects/" + projectId + "/tasks";
     if (req.url === "/api/projects/" + projectId + "/economics" && req.method === "GET") return json(res, 200, economics);
+    if (req.url === "/api/overview" && req.method === "GET") return json(res, 200, overview);
     if (req.url === taskBase + "/options") return json(res, 200, { routes: [{ route_id: "offline-fixture", logical_model_id: "offline-fixture", real_execution_eligible: false }], execution_available: false });
     if (req.url === taskBase && req.method === "GET") return json(res, 200, { tasks: [], next_cursor: null });
     if (req.url === "/api/me") return json(res, 200, { user_id: uid, organization: { id: org, name: "First organization" } });
@@ -108,12 +111,44 @@ test.afterAll(async () => {
 });
 test.beforeEach(async ({ page }) => { projects = []; observations = []; rejectIdentity = false; stalledAuth = ""; authRequests = []; abortedAuth = 0;
   economics = { project_id: projectId, task_count: 0, execution_count: 0, usage_status: 'UNAVAILABLE', usage_event_count: 0, input_tokens: null, output_tokens: null, total_tokens: null, economic_status: 'NO_EXECUTION', computed_cost_usd: null, cost_bearer: null, receipt_count: 0, executed_supply: [] };
+  overview = { project_count: 0, projects_truncated: false, task_count: 0, tasks_truncated: false, execution_count: 0, executions_truncated: false, usage_status: 'UNAVAILABLE', input_tokens: null, output_tokens: null, total_tokens: null, economic_status: 'NO_EXECUTION', computed_cost_usd: null, cost_bearer: null, evidence_truncated: false, models_truncated: false, providers_truncated: false, model_mix: [], provider_mix: [], recent_projects: [] };
   await page.route("**/*", (route) => { const u = new URL(route.request().url()); return ["127.0.0.1", "localhost"].includes(u.hostname) ? route.continue() : route.abort(); }); });
 async function login(page: Page) { await page.goto("/login"); await page.getByLabel("Email address").fill("first@example.test"); await page.getByLabel("Password", { exact: true }).fill("offline-fixture-only"); await page.getByRole("button", { name: "Sign in", exact: true }).click(); await expect(page).toHaveURL(/\/projects$/); }
 
 test("unauthenticated redirects and invalid sign-in fails safely", async ({ page }) => {
   await page.goto("/projects"); await expect(page).toHaveURL(/\/login$/);
+  await page.goto("/"); await expect(page).toHaveURL(/\/login$/);
   await page.getByLabel("Email address").fill("first@example.test"); await page.getByLabel("Password", { exact: true }).fill("incorrect"); await page.getByRole("button", { name: "Sign in", exact: true }).click(); await expect(page.locator('form [role="alert"]')).toHaveText("We couldn't sign you in. Check your details and try again.");
+});
+test("authenticated root opens truthful Overview with only implemented navigation", async ({ page }) => {
+  await login(page); await page.goto("/"); await expect(page).toHaveURL(/\/overview$/);
+  await expect(page.getByRole("heading", { name: "Overview", exact: true })).toBeVisible();
+  await expect(page.getByText("Organize your AI work")).toBeVisible();
+  await expect(page.getByText(/\$0/)).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Overview", exact: true })).toHaveAttribute("aria-current", "page");
+  await expect(page.getByRole("link", { name: "Projects", exact: true })).toBeVisible();
+  for (const hidden of ["Usage", "Spend", "Savings", "Rewards", "Providers", "Settings"]) {
+    await expect(page.getByRole("link", { name: hidden, exact: true })).toHaveCount(0);
+  }
+  expect(observations.some((request) => request.url === "/api/overview")).toBe(true);
+});
+test("Overview preserves partial evidence and computed-cost provenance", async ({ page }) => {
+  await login(page);
+  overview = { ...overview, project_count: 1, task_count: 2, execution_count: 2, usage_status: "PARTIAL",
+    input_tokens: 25, output_tokens: 9, total_tokens: 34, economic_status: "INCOMPLETE" };
+  await page.goto("/overview");
+  await expect(page.getByText("Usage evidence is partial.")).toBeVisible();
+  await expect(page.getByText("34", { exact: true })).toBeVisible();
+  await expect(page.getByText("Economic evidence is incomplete.")).toBeVisible();
+  await expect(page.getByText(/\$0/)).toHaveCount(0);
+  overview = { ...overview, usage_status: "AVAILABLE", economic_status: "COMPUTED", computed_cost_usd: "1.25",
+    model_mix: [{ logical_model_id: "logical.text.v1", execution_count: 2 }],
+    provider_mix: [{ supplier_id: "supplier", underlying_provider: "provider", reported_provider_id: null, execution_count: 2 }] };
+  await page.reload();
+  await expect(page.getByText("$1.25", { exact: true })).toBeVisible();
+  await expect(page.getByText(/not a provider invoice amount/)).toBeVisible();
+  await expect(page.getByText("logical.text.v1")).toBeVisible();
+  await expect(page.getByText("supplier / provider")).toBeVisible();
 });
 test("sign in, create My First Project, reopen workspace and sign out", async ({ page }) => {
   await login(page); await page.getByLabel("Project name").fill("My First Project"); await page.getByLabel("Description", { exact: false }).fill("Our first focused workspace"); const [created] = await Promise.all([page.waitForResponse((r) => r.url().endsWith("/api/projects") && r.request().method() === "POST"), page.getByRole("button", { name: "Create project", exact: true }).click()]);
@@ -134,6 +169,7 @@ test("sign in, create My First Project, reopen workspace and sign out", async ({
 });
 test("restricted API paths, methods and missing identity deny", async ({ request }) => {
   expect((await request.get("/api/me")).status()).toBe(401);
+  expect((await request.get("/api/overview")).status()).toBe(401);
   expect((await request.get("/api/admin")).status()).toBe(404);
   expect((await request.get("/api/projects/" + projectId + "/economics")).status()).toBe(401);
   expect((await request.post("/api/me", { data: {} })).status()).toBe(404);

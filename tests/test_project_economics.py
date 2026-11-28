@@ -20,6 +20,7 @@ def evidence_row(task_id, *, execution_id=None, usage_event_id=None, usage_statu
                  supplier=None, provider=None, reported_provider=None, route=None):
     return {
         "task_id": task_id, "execution_id": execution_id, "execution_status": "succeeded",
+        "dispatch_started_at": True if execution_id is not None else None,
         "usage_event_id": usage_event_id, "usage_status": usage_status,
         "input_tokens": input_tokens, "output_tokens": output_tokens,
         "total_tokens": total_tokens, "assessment_status": assessment_status,

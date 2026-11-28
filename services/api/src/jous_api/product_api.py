@@ -10,6 +10,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from .dependencies import get_access_service, get_request_identity
 from .projects import ProjectService
 from .project_economics import PROJECT_EXECUTION_EVIDENCE_SQL, summarize_project_economics
+from .organization_overview import (
+    MAX_EVIDENCE_ROWS, MAX_EXECUTIONS, MAX_PROJECTS, MAX_RECEIPTS, MAX_TASKS,
+    OVERVIEW_COUNTS_SQL, OVERVIEW_EVIDENCE_SQL, OVERVIEW_PROJECTS_SQL,
+    summarize_organization_overview,
+)
+from .permissions import Action
 
 router = APIRouter(prefix="/api")
 
@@ -96,6 +102,53 @@ class ProjectEconomicsResponse(BaseModel):
     executed_supply: list[ExecutedSupplyEvidence]
 
 
+class OverviewModelMix(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    logical_model_id: str
+    execution_count: int
+
+
+class OverviewProviderMix(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    supplier_id: str
+    underlying_provider: str
+    reported_provider_id: str | None
+    execution_count: int
+
+
+class OverviewRecentProject(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    project_id: UUID
+    project_name: str
+    created_at: datetime
+
+
+class OverviewResponse(BaseModel):
+    """Strict organization aggregate; no source-table records cross the API."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    project_count: int
+    projects_truncated: bool
+    task_count: int
+    tasks_truncated: bool
+    execution_count: int
+    executions_truncated: bool
+    usage_status: Literal["AVAILABLE", "PARTIAL", "UNAVAILABLE"]
+    input_tokens: int | None
+    output_tokens: int | None
+    total_tokens: int | None
+    economic_status: Literal[
+        "NO_EXECUTION", "NO_EVIDENCE", "INCOMPLETE", "UNAVAILABLE", "COMPUTED", "PARTIAL",
+    ]
+    computed_cost_usd: str | None = Field(default=None, pattern=r"^\d+(?:\.\d+)?$")
+    cost_bearer: Literal["JOUS_BORNE", "CUSTOMER_DIRECT"] | None
+    evidence_truncated: bool
+    models_truncated: bool
+    providers_truncated: bool
+    model_mix: list[OverviewModelMix]
+    provider_mix: list[OverviewProviderMix]
+    recent_projects: list[OverviewRecentProject]
+
+
 async def economic_processor(request: Request):
     return request.app.state.economic_post_execution_processor
 
@@ -172,3 +225,62 @@ async def read_project_economics(
     if receipt_rows is None:
         raise HTTPException(503, "Project economics unavailable")
     return summarize_project_economics(source_rows, receipt_rows, project.id)
+
+
+@router.get("/overview", response_model=OverviewResponse)
+async def read_overview(
+    request: Request, identity=Depends(get_request_identity), projects=Depends(service),
+    processor=Depends(economic_processor),
+):
+    if request.query_params:
+        raise HTTPException(422, "Invalid query")
+    # Existing membership resolution derives the sole active organization.
+    # The endpoint accepts no tenant selector from the customer.
+    organization = await projects.organization(identity)
+    await projects.permissions.authorize(organization, Action.LIST_PROJECTS)
+    organization_id = organization.organization_id
+
+    counts = (await projects.session.execute(OVERVIEW_COUNTS_SQL, {
+        "organization_id": organization_id,
+        "project_limit": MAX_PROJECTS + 1,
+        "task_limit": MAX_TASKS + 1,
+        "execution_limit": MAX_EXECUTIONS + 1,
+    })).mappings().one()
+    projects_truncated = counts["project_count"] > MAX_PROJECTS
+    tasks_truncated = counts["task_count"] > MAX_TASKS
+    executions_truncated = counts["execution_count"] > MAX_EXECUTIONS
+    project_rows = (await projects.session.execute(OVERVIEW_PROJECTS_SQL, {
+        "organization_id": organization_id, "limit": MAX_PROJECTS + 1,
+    })).mappings().all()
+    selected_projects = list(project_rows[:MAX_PROJECTS])
+    project_ids = [row["project_id"] for row in selected_projects]
+
+    evidence_rows = []
+    if project_ids:
+        evidence_rows = list((await projects.session.execute(OVERVIEW_EVIDENCE_SQL, {
+            "organization_id": organization_id,
+            "project_ids": project_ids,
+            "limit": MAX_EVIDENCE_ROWS + 1,
+        })).mappings().all())
+    evidence_truncated = len(evidence_rows) > MAX_EVIDENCE_ROWS
+    evidence_rows = evidence_rows[:MAX_EVIDENCE_ROWS]
+    scopes = list(dict.fromkeys(
+        (row["project_id"], row["usage_event_id"])
+        for row in evidence_rows if row["usage_event_id"] is not None
+    ))
+    receipt_truncated = len(scopes) > MAX_RECEIPTS
+    receipt_scopes = scopes[:MAX_RECEIPTS]
+    receipt_rows = await processor.read_organization_economics(organization_id, receipt_scopes)
+    if receipt_rows is None:
+        raise HTTPException(503, "Overview economics unavailable")
+
+    result = summarize_organization_overview(
+        evidence_rows, receipt_rows,
+        project_count=min(counts["project_count"], MAX_PROJECTS),
+        task_count=min(counts["task_count"], MAX_TASKS),
+        execution_count=min(counts["execution_count"], MAX_EXECUTIONS),
+        projects_truncated=projects_truncated, tasks_truncated=tasks_truncated,
+        executions_truncated=executions_truncated, evidence_truncated=evidence_truncated,
+        receipt_truncated=receipt_truncated, recent_projects=selected_projects,
+    )
+    return result

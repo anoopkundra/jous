@@ -12,7 +12,7 @@ export default async function Projects({ searchParams }: { searchParams: Promise
     page = await readApi<ProjectPage>("/api/projects" + (after ? "?after=" + encodeURIComponent(after) : ""));
   } catch (error) { if (error instanceof ApiError && error.sessionMissing) redirect("/login");
     return <AccessUnavailable />; }
-  return <AppShell identityLabel={me.organization.name}>
+  return <AppShell identityLabel={me.organization.name} activePage="projects">
     <div className="mx-auto max-w-6xl space-y-8">
       <section className="page-heading" aria-labelledby="projects-title">
         <div>

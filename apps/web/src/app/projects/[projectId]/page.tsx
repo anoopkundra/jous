@@ -13,7 +13,7 @@ export default async function Workspace({ params }: { params: Promise<{ projectI
   catch (error) { if (error instanceof ApiError && error.sessionMissing) redirect("/login");
     if (error instanceof ApiError && [401, 403].includes(error.status)) return <AccessUnavailable />;
     return <main className="mx-auto max-w-3xl px-6 py-12"><Link href="/projects" className="text-sm font-semibold text-teal-800 underline underline-offset-4">Projects</Link><Card className="mt-8"><p className="eyebrow">PROJECT</p><h1 className="mt-2 text-2xl font-semibold">Project unavailable</h1><p className="mt-3 leading-6 text-slate-600">This project is unavailable to your account. Return to Projects to continue.</p></Card></main>; }
-  return <AppShell identityLabel={project.name}>
+  return <AppShell identityLabel={project.name} activePage="projects">
     <div className="mx-auto max-w-6xl space-y-7">
       <div className="flex flex-wrap items-center gap-2 text-sm">
         <Link href="/projects" aria-label="Project list" className="font-semibold text-slate-500 underline decoration-slate-300 underline-offset-4 hover:text-teal-800">Projects</Link>
