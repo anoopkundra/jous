@@ -201,7 +201,7 @@ async def _validate_foundation(connection, *, state=True, product=False, product
                 if economic_ledger:
                     runtime_relations += ",'supplier_funding_authorities'"
                 if provider_connections:
-                    runtime_relations += ",'provider_connections','provider_connection_events'"
+                    runtime_relations += ",'provider_connections','provider_connection_events','provider_data_transmission_authorizations'"
                 unrelated_safe = await connection.scalar(text("SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c "
                     "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
                     "CROSS JOIN (VALUES ('jous_runtime'),('jous_security_reader')) r(name) "

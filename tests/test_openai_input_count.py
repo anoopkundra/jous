@@ -17,15 +17,19 @@ from jous_api.openai_input_count import (
     OpenAIResponsesTextRequest, verify_openai_input_count_evidence,
 )
 from jous_supply.registry import HF_ROUTE
+from jous_api.openai_route_qualification import (
+    CustomerDirectQualificationBinding, OPENAI_ROUTE_QUALIFICATION,
+)
 
 NOW = datetime(2026, 11, 28, tzinfo=timezone.utc)
 MODEL = "openai-model-test-only"
 ROUTE = OpenAIInputCountRoute(
     route_id="test-only-openai-route", route_version=1,
-    logical_capability="jous.text.general.v1", logical_model_id=MODEL,
+    logical_capability="jous.text.general.v1", logical_model_id="jous.text.general.v1",
+    provider_model_id=MODEL,
     logical_model_version=1, provider_id="openai",
     request_format_id="responses-system-user-text-v1",
-    admission_version="test-only-v1", context_capacity=8192,
+    admission_version="test-only-v1", context_capacity=8192, output_allowance=512,
 )
 
 
@@ -64,10 +68,16 @@ class OpenAIInputCountTests(unittest.IsolatedAsyncioTestCase):
         )
         self.context_sha = b"c" * 32
         self.request = OpenAIResponsesTextRequest(MODEL, "server system", "customer input", 512)
+        self.transmission = SimpleNamespace(
+            id=uuid4(), organization_id=self.organization_id, connection_id=self.connection.id,
+            provider_id="openai", authorization_version=1,
+            policy_version="jous.openai.data-transmission.v1",
+            purposes=frozenset({"OPENAI_INPUT_COUNT"}), revoked_at=None)
         self.authorizer = OpenAIInputCountPreflightAuthorizer(b"k" * 32)
         self.grant = self.authorizer.issue(
             organization_id=self.organization_id, connection=self.connection,
-            request=self.request, route=ROUTE, context_sha256=self.context_sha, now=NOW)
+            request=self.request, route=ROUTE, transmission_authorization=self.transmission,
+            context_sha256=self.context_sha, now=NOW)
         self.resolver = FakeResolver()
         self.client = FakeCountClient()
         self.authority = OpenAIInputCountAdmissionAuthority(
@@ -82,7 +92,8 @@ class OpenAIInputCountTests(unittest.IsolatedAsyncioTestCase):
     async def test_valid_count_yields_separate_verified_typed_evidence(self):
         result = await self.authority.admit(
             organization_id=self.organization_id, connection=self.connection,
-            authorization=self.grant, request=self.request, route=ROUTE,
+            authorization=self.grant, transmission_authorization=self.transmission,
+            request=self.request, route=ROUTE,
             context_sha256=self.context_sha)
         self.assertEqual(result.context_admission.value, 19)
         self.assertEqual(result.context_admission.unit, "input_tokens")
@@ -92,6 +103,11 @@ class OpenAIInputCountTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.economic_quantity.status, "VERIFIED")
         self.assertIsNot(result.context_admission, result.economic_quantity)
         self.assertEqual(result.generic_evidence["authority_id"], OPENAI_AUTHORITY_ID)
+        compatibility = result.generic_evidence["compatibility"]
+        self.assertEqual(compatibility["logical_capability"], "jous.text.general.v1")
+        self.assertEqual(compatibility["logical_model_id"], "jous.text.general.v1")
+        self.assertEqual(compatibility["provider_model_id"], MODEL)
+        self.assertEqual(result.persistence_evidence["model_id"], MODEL)
         self.assertEqual(result.generic_evidence["authority_type"], "PROVIDER_COUNT")
         self.assertNotIn("qwen", json.dumps(result.generic_evidence).lower())
         self.assertIsNone(result.persistence_evidence.get("tokenizer_manifest_sha256"))
@@ -109,11 +125,13 @@ class OpenAIInputCountTests(unittest.IsolatedAsyncioTestCase):
     async def test_evidence_is_bound_to_model_route_request_context_and_preflight(self):
         result = await self.authority.admit(
             organization_id=self.organization_id, connection=self.connection,
-            authorization=self.grant, request=self.request, route=ROUTE,
+            authorization=self.grant, transmission_authorization=self.transmission,
+            request=self.request, route=ROUTE,
             context_sha256=self.context_sha)
         verified = verify_openai_input_count_evidence(
             evidence=result.generic_evidence, request=self.request, route=ROUTE,
             context_sha256=self.context_sha, authorization=self.grant,
+            transmission_authorization=self.transmission,
             preflight_authorizer=self.authorizer, connection=self.connection,
             organization_id=self.organization_id, now=NOW)
         self.assertEqual(verified, result.generic_evidence)
@@ -128,6 +146,7 @@ class OpenAIInputCountTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 verify_openai_input_count_evidence(
                     evidence=result.generic_evidence, authorization=self.grant,
+                    transmission_authorization=self.transmission,
                     preflight_authorizer=self.authorizer, connection=self.connection,
                     organization_id=self.organization_id, now=NOW, **values)
         bad = copy.deepcopy(result.generic_evidence)
@@ -135,13 +154,16 @@ class OpenAIInputCountTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             verify_openai_input_count_evidence(
                 evidence=bad, request=self.request, route=ROUTE, context_sha256=self.context_sha,
-                authorization=self.grant, preflight_authorizer=self.authorizer,
+                authorization=self.grant, transmission_authorization=self.transmission,
+                preflight_authorizer=self.authorizer,
                 connection=self.connection, organization_id=self.organization_id, now=NOW)
 
     async def test_wrong_version_tenant_model_status_and_expiry_fail_before_count(self):
         cases = (
             (self.organization_id, self.changed_connection(credential_version=4), self.request, ROUTE, self.context_sha, NOW),
             (uuid4(), self.connection, self.request, ROUTE, self.context_sha, NOW),
+            (self.organization_id, self.changed_connection(provider_id="openrouter"), self.request,
+             ROUTE, self.context_sha, NOW),
             (self.organization_id, self.connection, replace(self.request, model_id="other"), ROUTE, self.context_sha, NOW),
             (self.organization_id, self.connection, self.request,
              replace(ROUTE, route_version=2), self.context_sha, NOW),
@@ -154,15 +176,26 @@ class OpenAIInputCountTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(org=org, connection=connection, request=request):
                 with self.assertRaises(ValueError):
                     await self.authority.admit(organization_id=org, connection=connection,
-                        authorization=self.grant, request=request, route=route,
+                        authorization=self.grant, transmission_authorization=self.transmission,
+                        request=request, route=route,
                         context_sha256=context)
+        for connection, grant in (
+            (self.changed_connection(id=uuid4()), self.transmission),
+            (self.connection, SimpleNamespace(**(vars(self.transmission) | {"authorization_version": 2}))),
+        ):
+            with self.subTest(connection=connection, transmission=grant), self.assertRaises(ValueError):
+                self.authorizer.verify(self.grant, organization_id=self.organization_id,
+                    connection=connection, request=self.request,
+                    transmission_authorization=grant, route=ROUTE,
+                    context_sha256=self.context_sha, now=NOW)
         expired_authority = OpenAIInputCountAdmissionAuthority(
             client=self.client, credential_resolver=self.resolver,
             preflight_authorizer=self.authorizer,
             clock=lambda: NOW + timedelta(seconds=31))
         with self.assertRaises(ValueError):
             await expired_authority.admit(organization_id=self.organization_id,
-                connection=self.connection, authorization=self.grant, request=self.request,
+                connection=self.connection, authorization=self.grant,
+                transmission_authorization=self.transmission, request=self.request,
                 route=ROUTE, context_sha256=self.context_sha)
         self.assertEqual(self.resolver.calls, [])
         self.assertEqual(self.client.calls, [])
@@ -174,7 +207,8 @@ class OpenAIInputCountTests(unittest.IsolatedAsyncioTestCase):
             preflight_authorizer=self.authorizer, clock=lambda: NOW)
         with self.assertRaisesRegex(ValueError, "exceeds admitted context"):
             await authority.admit(organization_id=self.organization_id,
-                connection=self.connection, authorization=self.grant, request=self.request,
+                connection=self.connection, authorization=self.grant,
+                transmission_authorization=self.transmission, request=self.request,
                 route=ROUTE, context_sha256=self.context_sha)
 
     async def test_count_failure_or_bad_count_never_returns_admission(self):
@@ -186,6 +220,7 @@ class OpenAIInputCountTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 await authority.admit(organization_id=self.organization_id,
                     connection=self.connection, authorization=self.grant,
+                    transmission_authorization=self.transmission,
                     request=self.request, route=ROUTE, context_sha256=self.context_sha)
         failing = OpenAIInputCountAdmissionAuthority(
             client=FakeCountClient(error=RuntimeError("sensitive upstream text")),
@@ -193,7 +228,8 @@ class OpenAIInputCountTests(unittest.IsolatedAsyncioTestCase):
             clock=lambda: NOW)
         with self.assertRaisesRegex(RuntimeError, "OpenAI input count unavailable") as error:
             await failing.admit(organization_id=self.organization_id,
-                connection=self.connection, authorization=self.grant, request=self.request,
+                connection=self.connection, authorization=self.grant,
+                transmission_authorization=self.transmission, request=self.request,
                 route=ROUTE, context_sha256=self.context_sha)
         self.assertNotIn("sensitive upstream text", str(error.exception))
 
@@ -206,7 +242,8 @@ class OpenAIInputCountTests(unittest.IsolatedAsyncioTestCase):
             preflight_authorizer=self.authorizer, clock=lambda: NOW)
         with self.assertRaisesRegex(RuntimeError, "OpenAI input count unavailable") as error:
             await failing_resolver.admit(organization_id=self.organization_id,
-                connection=self.connection, authorization=self.grant, request=self.request,
+                connection=self.connection, authorization=self.grant,
+                transmission_authorization=self.transmission, request=self.request,
                 route=ROUTE, context_sha256=self.context_sha)
         self.assertNotIn("JOUS_TEST_SECRET_DO_NOT_USE", str(error.exception))
         self.assertEqual(self.client.calls, [])
@@ -219,8 +256,77 @@ class OpenAIInputCountTests(unittest.IsolatedAsyncioTestCase):
         altered = replace(self.grant, operation="OPENAI_RESPONSES")
         with self.assertRaises(ValueError):
             self.authorizer.verify(altered, organization_id=self.organization_id,
-                connection=self.connection, request=self.request, route=ROUTE,
+                connection=self.connection, request=self.request,
+                transmission_authorization=self.transmission, route=ROUTE,
                 context_sha256=self.context_sha, now=NOW)
+        self.assertEqual(self.client.calls, [])
+
+    async def test_transmission_authority_is_purpose_version_and_tenant_bound(self):
+        from jous_api.provider_data_transmission import require_transmission_authorization
+        for changes in (
+            {"purposes": frozenset({"OPENAI_RESPONSES_EXECUTION"})},
+            {"organization_id": uuid4()},
+            {"connection_id": uuid4()},
+            {"revoked_at": NOW},
+            {"policy_version": "unknown"},
+        ):
+            altered = SimpleNamespace(**(vars(self.transmission) | changes))
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                require_transmission_authorization(altered, organization_id=self.organization_id,
+                    connection=self.connection, purpose="OPENAI_INPUT_COUNT")
+        execution_only = SimpleNamespace(**(vars(self.transmission) | {
+            "purposes": frozenset({"OPENAI_RESPONSES_EXECUTION"})}))
+        with self.assertRaises(ValueError):
+            require_transmission_authorization(execution_only, organization_id=self.organization_id,
+                connection=self.connection, purpose="OPENAI_INPUT_COUNT")
+        both = SimpleNamespace(**(vars(self.transmission) | {
+            "purposes": frozenset({"OPENAI_INPUT_COUNT", "OPENAI_RESPONSES_EXECUTION"})}))
+        with self.assertRaises(ValueError):
+            require_transmission_authorization(self.transmission, organization_id=self.organization_id,
+                connection=self.connection, purpose="OPENAI_RESPONSES_EXECUTION")
+        require_transmission_authorization(both, organization_id=self.organization_id,
+            connection=self.connection, purpose="OPENAI_RESPONSES_EXECUTION")
+
+    def test_production_route_is_qualified_but_permanently_non_dispatchable_here(self):
+        route = OPENAI_ROUTE_QUALIFICATION
+        self.assertEqual(route.logical_capability, "jous.text.general.v1")
+        self.assertEqual(route.logical_model_id, "jous.text.general.v1")
+        self.assertEqual(route.provider_model_id, "gpt-6.2-sol")
+        self.assertEqual(route.context_capacity, 32768)
+        self.assertEqual(route.output_allowance, 1024)
+        self.assertEqual(route.maximum_input_count, 31744)
+        self.assertEqual(route.economic_mode, "CUSTOMER_DIRECT")
+        self.assertFalse(route.production_executable)
+        self.assertFalse(route.real_execution_eligible)
+        self.assertFalse(route.dispatchable)
+        route.assert_non_dispatchable()
+        from jous_supply.contracts import RouteUnavailable
+        from jous_supply.registry import resolve
+        with self.assertRaises(RouteUnavailable):
+            resolve(route.logical_model_id, route.route_id)
+        self.assertEqual(OPENAI_ROUTE_QUALIFICATION.input_count_route().logical_model_id,
+                         "jous.text.general.v1")
+        binding = CustomerDirectQualificationBinding(
+            self.organization_id, route.route_id, route.route_version, route.logical_capability,
+            self.connection.id, "openai", route.provider_model_id, "API_KEY", 3,
+            self.transmission.id, 1, None, b"e" * 32)
+        self.assertEqual(binding.cost_bearer, "CUSTOMER_DIRECT")
+        self.assertEqual(binding.account_owner, "CUSTOMER")
+        self.assertIsNone(binding.supplier_payable)
+        self.assertIsNone(binding.jous_supplier_accrual)
+        self.assertFalse(binding.economically_eligible)
+        self.assertFalse(binding.dispatchable)
+        with self.assertRaises(ValueError):
+            replace(binding, credential_version=4, dispatchable=True)
+
+    async def test_revoked_transmission_grant_denies_before_credential_resolution(self):
+        revoked = SimpleNamespace(**(vars(self.transmission) | {"revoked_at": NOW}))
+        with self.assertRaises(ValueError):
+            await self.authority.admit(organization_id=self.organization_id,
+                connection=self.connection, authorization=self.grant,
+                transmission_authorization=revoked, request=self.request,
+                route=ROUTE, context_sha256=self.context_sha)
+        self.assertEqual(self.resolver.calls, [])
         self.assertEqual(self.client.calls, [])
 
     async def test_fake_http_transport_uses_fixed_tls_origin_and_strict_response(self):

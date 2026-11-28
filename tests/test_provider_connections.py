@@ -16,7 +16,7 @@ from jous_api.identity import AccessDenied, RequestIdentity
 from jous_api.product_app import create_product_app
 from jous_api.permissions import Action, permits
 from jous_api.provider_connections import ProviderConnectionService
-from jous_api.provider_connections_api import connection_service
+from jous_api.provider_connections_api import connection_service, transmission_service
 from test_product_api import call
 
 
@@ -61,6 +61,13 @@ class FakeApiConnectionService:
         return ProviderConnectionService.dto(self.row)
 
 
+class FakeTransmissionService:
+    def __init__(self):
+        self._org = AsyncMock(return_value=SimpleNamespace(organization_id=uuid4()))
+        self.create = AsyncMock(return_value={"id": str(uuid4()), "purposes": ["OPENAI_INPUT_COUNT"]})
+        self.list = AsyncMock(return_value=[])
+        self.revoke = AsyncMock(return_value={"revoked_at": "2026-01-01T00:00:00Z"})
+
 class ProviderConnectionApiTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.app = create_product_app(Settings(environment="test"))
@@ -78,7 +85,9 @@ class ProviderConnectionApiTests(unittest.IsolatedAsyncioTestCase):
         self.access.resolve.side_effect = lambda _: RequestIdentity(self.user)
         self.app.dependency_overrides[get_access_service] = lambda: self.access
         self.fake = FakeApiConnectionService()
+        self.fake_transmission = FakeTransmissionService()
         self.app.dependency_overrides[connection_service] = lambda: self.fake
+        self.app.dependency_overrides[transmission_service] = lambda: self.fake_transmission
 
     async def test_authentication_and_safe_metadata_contract(self):
         self.assertEqual((await call(self.app, "/api/providers/openai/connections", token=None))[0], 401)
@@ -148,6 +157,33 @@ class ProviderConnectionApiTests(unittest.IsolatedAsyncioTestCase):
                                      body={"credential": SENTINEL})
         self.assertEqual(status, 503)
         self.assertNotIn(SENTINEL, json.dumps(body))
+
+    async def test_transmission_authorization_is_separate_strict_and_revocable(self):
+        path = f"/api/providers/openai/connections/{CONNECTION_ID}/transmission-authorizations"
+        status, body, headers = await call(self.app, path, "POST",
+            body={"purposes": ["OPENAI_INPUT_COUNT"]})
+        self.assertEqual(status, 201)
+        self.assertEqual(body["purposes"], ["OPENAI_INPUT_COUNT"])
+        self.assertEqual(headers[b"cache-control"], b"private, no-store")
+        self.fake_transmission.create.assert_awaited_once()
+        self.fake_transmission._org.assert_awaited()
+        self.assertEqual((await call(self.app, path))[0], 200)
+        authorization_id = uuid4()
+        status, revoked, _ = await call(self.app,
+            f"/api/providers/openai/connections/transmission-authorizations/{authorization_id}/revoke", "POST")
+        self.assertEqual(status, 200)
+        self.assertIn("revoked_at", revoked)
+        self.assertEqual((await call(self.app, path, "POST",
+            body={"purposes": ["OPENAI_INPUT_COUNT", "OPENAI_INPUT_COUNT"]}))[0], 422)
+        self.assertEqual((await call(self.app, path, "POST",
+            body={"purposes": ["OPENAI_INPUT_COUNT"], "organization_id": str(uuid4())}))[0], 422)
+        self.fake_transmission.create.reset_mock()
+        self.fake_transmission._org.side_effect = AccessDenied()
+        status, body, _ = await call(self.app, path, "POST", body=b"not json",
+            headers=[(b"content-type", b"text/plain")])
+        self.assertIn(status, (403, 404))
+        self.fake_transmission.create.assert_not_awaited()
+        self.assertNotIn("not json", json.dumps(body))
         status, body, _ = await call(self.app, "/api/providers/openai/connections", "POST", body=b"invalid")
         self.assertEqual(status, 422)
         self.assertNotIn(SENTINEL, json.dumps(body))
@@ -323,6 +359,29 @@ class ProviderConnectionMigrationTests(unittest.TestCase):
         self.assertIn("has_column_privilege", validator)
         self.assertIn("unsafe_acl", validator)
         self.assertNotIn("SECURITY DEFINER", source.upper())
+
+    def test_transmission_authorization_is_revocable_org_scoped_and_not_execution(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        migration = (root / "services/api/migrations/versions/0015_openai_data_transmission.py").read_text()
+        validator = (root / "services/api/src/jous_api/provider_connection_validation.py").read_text()
+        self.assertIn('revision = "0015_openai_data_transmission"', migration)
+        self.assertIn('down_revision = "0014_openai_input_count"', migration)
+        self.assertIn("provider_data_transmission_authorizations", migration)
+        self.assertIn("ENABLE ROW LEVEL SECURITY", migration)
+        self.assertIn("FORCE ROW LEVEL SECURITY", migration)
+        self.assertIn("REVOKE ALL ON TABLE public.provider_data_transmission_authorizations", migration)
+        self.assertIn("TO jous_runtime", migration)
+        self.assertIn("allow_input_count", migration)
+        self.assertIn("allow_responses_execution", migration)
+        self.assertIn("revoked_at", migration)
+        self.assertIn("NOT VALID", migration)
+        self.assertNotIn("jous_economic_processor TO", migration)
+        self.assertNotIn("secret_handle", migration)
+        self.assertNotIn("SECURITY DEFINER", migration.upper())
+        self.assertIn("_TRANSMISSION_COLUMNS", validator)
+        self.assertIn("_TRANSMISSION_INSERT", validator)
+        self.assertIn("provider_data_transmission_authorizations", validator)
 
     def test_connection_write_path_cannot_create_economic_or_execution_records(self):
         from pathlib import Path

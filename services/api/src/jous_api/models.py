@@ -3,7 +3,8 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text, UniqueConstraint, func
+from sqlalchemy import (CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index,
+                        String, Text, UniqueConstraint, func, text)
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -115,3 +116,40 @@ class ProviderConnectionEvent(Base):
     request_id: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False,
                                                  server_default=func.now())
+
+
+class ProviderDataTransmissionAuthorization(Record, Base):
+    """Auditable purpose grant; contains no credential or provider payload."""
+    __tablename__ = "provider_data_transmission_authorizations"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "id", name="uq_provider_transmission_org_id"),
+        UniqueConstraint("organization_id", "connection_id", "authorization_version",
+                         name="uq_provider_transmission_connection_version"),
+        Index("ix_provider_transmission_org_connection", "organization_id", "connection_id"),
+        CheckConstraint("provider_id = 'openai'", name="provider_registered"),
+        CheckConstraint("authorization_version >= 1", name="version_positive"),
+        CheckConstraint("policy_version = 'jous.openai.data-transmission.v1'", name="policy_registered"),
+        CheckConstraint("allow_input_count OR allow_responses_execution", name="purpose_nonempty"),
+        CheckConstraint("(revoked_at IS NULL) = (revoked_by_user_id IS NULL)", name="revocation_pair"),
+        ForeignKeyConstraint(
+            ["organization_id", "connection_id"],
+            ["provider_connections.organization_id", "provider_connections.id"],
+            name="fk_provider_transmission_connection", ondelete="RESTRICT"),
+    )
+    organization_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    connection_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    provider_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    authorization_version: Mapped[int] = mapped_column(nullable=False)
+    allow_input_count: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
+    allow_responses_execution: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
+    policy_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_by_user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    revoked_by_user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    @property
+    def purposes(self):
+        from .provider_data_transmission import OPENAI_INPUT_COUNT, OPENAI_RESPONSES_EXECUTION
+        return frozenset(p for p, allowed in ((OPENAI_INPUT_COUNT, self.allow_input_count),
+                                               (OPENAI_RESPONSES_EXECUTION, self.allow_responses_execution))
+                         if allowed)

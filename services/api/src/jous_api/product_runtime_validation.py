@@ -729,7 +729,8 @@ def expected_constraints():
             # The generic-admission check is intentionally NOT VALID so
             # frozen pre-migration Qwen rows remain readable. PostgreSQL still
             # enforces it for all new task inserts and updates.
-            validated = not (table.name == 'tasks' and str(c.name) == 'ck_tasks_admission_authority')
+            validated = not (table.name == 'tasks' and str(c.name) in
+                             {'ck_tasks_admission_authority', 'ck_tasks_openai_route_binding'})
             expected[(table.name,str(c.name))] = (kind,False,False,validated,cols,'public' if kind=='f' else None,
                 target_table,target,'r' if kind=='f' else ' ','r' if kind=='f' else ' ',check_expression)
     return expected

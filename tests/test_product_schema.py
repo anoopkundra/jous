@@ -4,7 +4,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import CheckConstraint,ForeignKeyConstraint,UniqueConstraint,PrimaryKeyConstraint
 from sqlalchemy.dialects.postgresql import UUID,BYTEA,JSONB
-from jous_api.models import Base,Project
+from jous_api.models import Base,Project,ProviderDataTransmissionAuthorization
 from jous_api.task_models import Task,Execution,tasks,executions,TASK_COLUMNS,EXECUTION_COLUMNS,TASK_CHECKS,EXECUTION_CHECKS
 from jous_api.usage_event_models import usage_events
 from jous_api.economic_models import (supplier_funding_authorities, economic_receipts,
@@ -17,9 +17,16 @@ class ProductSchemaTests(unittest.TestCase):
         self.assertEqual(set(Base.metadata.tables),{'public.'+n for n in
             ('users','organizations','organization_memberships','projects','tasks','executions','usage_events',
              'supplier_funding_authorities','economic_receipts','ledger_accounts','ledger_transactions','ledger_entries',
-             'provider_connections','provider_connection_events')})
+             'provider_connections','provider_connection_events','provider_data_transmission_authorizations')})
         self.assertEqual(tuple(tasks.columns.keys()),TASK_COLUMNS)
         self.assertEqual(tuple(executions.columns.keys()),EXECUTION_COLUMNS)
+        transmission = ProviderDataTransmissionAuthorization.__table__
+        self.assertEqual(set(transmission.columns.keys()), {
+            'id','organization_id','connection_id','provider_id','authorization_version',
+            'allow_input_count','allow_responses_execution','policy_version','created_by_user_id',
+            'revoked_by_user_id','revoked_at','created_at','updated_at'})
+        self.assertFalse(any('secret' in name or 'credential' in name or 'token' in name
+                             for name in transmission.columns.keys()))
     def test_no_record_mutability_or_client_defaults(self):
         from jous_api.persistence import Record
         for cls,table,stamp in [(Task,tasks,'created_at'),(Execution,executions,'recorded_at')]:
@@ -77,9 +84,10 @@ class ProductSchemaTests(unittest.TestCase):
         self.assertEqual(set(executions.indexes),set())
     def test_exact_linear_migration_chain(self):
         scripts=ScriptDirectory.from_config(Config(str(INI)))
-        self.assertEqual(scripts.get_heads(),['0014_openai_input_count'])
+        self.assertEqual(scripts.get_heads(),['0015_openai_data_transmission'])
         revisions=list(scripts.walk_revisions())
         self.assertEqual([(r.revision,r.down_revision) for r in revisions],[
+            ('0015_openai_data_transmission','0014_openai_input_count'),
             ('0014_openai_input_count','0013_provider_neutral_admission'),
             ('0013_provider_neutral_admission','0012_provider_connections'),
             ('0012_provider_connections','0011_pre_dispatch_auth'),

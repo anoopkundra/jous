@@ -11,6 +11,7 @@ from .credential_authority import CredentialAuthorityUnavailable
 from .dependencies import get_access_service, get_request_identity
 from .permissions import Action
 from .provider_connections import ProviderConnectionService
+from .provider_data_transmission import ProviderDataTransmissionService
 
 
 router = APIRouter(prefix="/api/providers/openai/connections")
@@ -69,9 +70,25 @@ class ConnectionList(BaseModel):
     connections: list[ConnectionResponse]
 
 
+class TransmissionAuthorizationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    purposes: list[Literal["OPENAI_INPUT_COUNT", "OPENAI_RESPONSES_EXECUTION"]] = Field(min_length=1, max_length=2)
+
+    @field_validator("purposes")
+    @classmethod
+    def unique_purposes(cls, value):
+        if len(set(value)) != len(value):
+            raise ValueError("Invalid authorization input")
+        return value
+
+
 def connection_service(request: Request, access=Depends(get_access_service)):
     return ProviderConnectionService(
         access, request.app.state.provider_credential_authority, request.app.state.logger)
+
+
+def transmission_service(access=Depends(get_access_service)):
+    return ProviderDataTransmissionService(access)
 
 
 async def body(request: Request, model):
@@ -115,6 +132,51 @@ async def create_connection(request: Request, identity=Depends(get_request_ident
     return result
 
 
+@router.post("/{connection_id}/transmission-authorizations", status_code=201)
+async def authorize_transmission(connection_id: UUID, request: Request,
+                                 identity=Depends(get_request_identity),
+                                 service=Depends(transmission_service)):
+    no_query(request)
+    await service._org(identity, Action.CREATE_PROVIDER_TRANSMISSION_AUTHORIZATION)
+    data = await body(request, TransmissionAuthorizationInput)
+    try:
+        return await service.create(identity, connection_id, data.purposes)
+    except Exception:
+        raise HTTPException(404, "Provider connection unavailable") from None
+
+
+@router.get("/{connection_id}/transmission-authorizations")
+async def list_transmission_authorizations(connection_id: UUID, request: Request,
+                                           identity=Depends(get_request_identity),
+                                           service=Depends(transmission_service)):
+    no_query(request)
+    try:
+        return {"authorizations": await service.list(identity, connection_id)}
+    except Exception:
+        raise HTTPException(404, "Provider connection unavailable") from None
+
+
+@router.post("/transmission-authorizations/{authorization_id}/revoke")
+async def revoke_transmission(authorization_id: UUID, request: Request,
+                              identity=Depends(get_request_identity),
+                              service=Depends(transmission_service)):
+    no_query(request)
+    await service._org(identity, Action.REVOKE_PROVIDER_TRANSMISSION_AUTHORIZATION)
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 1024:
+            raise HTTPException(413, "Request too large")
+        raw.extend(chunk)
+    if raw:
+        try:
+            if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json" or json.loads(bytes(raw)) != {}:
+                raise ValueError()
+        except ValueError:
+            raise HTTPException(422, "Invalid authorization input") from None
+    try:
+        return await service.revoke(identity, authorization_id)
+    except Exception:
+        raise HTTPException(404, "Authorization unavailable") from None
 @router.put("/{connection_id}/credential", response_model=ConnectionResponse)
 async def replace_credential(connection_id: UUID, request: Request,
                              identity=Depends(get_request_identity),

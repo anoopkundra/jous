@@ -22,6 +22,7 @@ from jous_supply.registry import resolve as resolve_source_route
 
 EXPECTED_REVISION = "0006_snapshot_binding"
 ECONOMIC_LEDGER_REVISION = "0009_economic_ledger_core"
+PROVIDER_CONNECTION_SUCCESSOR_REVISION = "0015_openai_data_transmission"
 TABLES = {"route_pricing_versions", "route_pricing_revocations", "route_decisions"}
 EXPECTED_COLUMNS = {
     "route_pricing_versions": {
@@ -329,7 +330,7 @@ async def validate_route_economics_runtime(connection, *, stage_observer=None,
                     raise ValueError()
             with _stage(stage_observer, "ROUTE_ECONOMICS_COLUMNS"):
                 expected_columns = {table: dict(values) for table, values in EXPECTED_COLUMNS.items()}
-                if expected_revision == ECONOMIC_LEDGER_REVISION:
+                if expected_revision in {ECONOMIC_LEDGER_REVISION, PROVIDER_CONNECTION_SUCCESSOR_REVISION}:
                     expected_columns["route_decisions"].update({
                         "funding_authority_id": "uuid",
                         "funding_authority_version": "integer",
@@ -359,7 +360,7 @@ async def validate_route_economics_runtime(connection, *, stage_observer=None,
                         raise ValueError()
                     actual[table].add(name)
                 expected_constraints = {table: set(names) for table, names in EXPECTED_CONSTRAINTS.items()}
-                if expected_revision == ECONOMIC_LEDGER_REVISION:
+                if expected_revision in {ECONOMIC_LEDGER_REVISION, PROVIDER_CONNECTION_SUCCESSOR_REVISION}:
                     expected_constraints["route_decisions"].update({
                         "fk_route_decisions_funding_authority", "ck_route_decisions_funding_binding"})
                 if actual != expected_constraints:
@@ -379,7 +380,7 @@ async def validate_route_economics_runtime(connection, *, stage_observer=None,
                     ("route_decisions", "fk_route_decisions_task_binding"): ("f", "tasks", ("task_id", "organization_id", "project_id", "actor_user_id", "dispatch_claim_id"), ("id", "organization_id", "project_id", "actor_user_id", "dispatch_claim_id"), "r", "r", False, False),
                     ("route_decisions", "fk_route_decisions_pricing"): ("f", "route_pricing_versions", ("pricing_version_id", "selected_route_id", "selected_route_version", "service_tier", "currency", "billing_basis"), ("pricing_version_id", "route_id", "route_version", "service_tier", "currency", "billing_basis"), "r", "r", False, False),
                 }
-                if expected_revision == ECONOMIC_LEDGER_REVISION:
+                if expected_revision in {ECONOMIC_LEDGER_REVISION, PROVIDER_CONNECTION_SUCCESSOR_REVISION}:
                     required_keys[("route_decisions", "fk_route_decisions_funding_authority")] = (
                         "f", "supplier_funding_authorities",
                         ("funding_authority_id", "funding_authority_version", "funding_authority_digest"),
@@ -395,7 +396,7 @@ async def validate_route_economics_runtime(connection, *, stage_observer=None,
                         raise ValueError()
                     check_expressions[(table, name)] = tuple(signature)
                 expected_checks = _source_check_asts()
-                if expected_revision == ECONOMIC_LEDGER_REVISION:
+                if expected_revision in {ECONOMIC_LEDGER_REVISION, PROVIDER_CONNECTION_SUCCESSOR_REVISION}:
                     expected_checks[("route_decisions", "ck_route_decisions_funding_binding")] = _economic_funding_check_ast()
                 if check_expressions != expected_checks:
                     raise ValueError()

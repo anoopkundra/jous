@@ -84,14 +84,18 @@ class ValidatorTests(unittest.IsolatedAsyncioTestCase):
         text='\n'.join(module.UPGRADE_SQL)
         additive_execution_constraint='ck_executions_credential_authority_ref'
         additive_admission_constraint='ck_tasks_admission_authority'
+        additive_openai_binding_constraint='ck_tasks_openai_route_binding'
         for name in [c.name for t in (tasks,executions) for c in t.constraints
-                     if c.name not in (additive_execution_constraint,additive_admission_constraint)]:self.assertIn(name,text)
+                     if c.name not in (additive_execution_constraint,additive_admission_constraint,
+                                       additive_openai_binding_constraint)]:self.assertIn(name,text)
         # Dispatch provenance was added forward-only by V1.4C 0009, not by the
         # frozen V1.2 execution migration whose literal contract is checked here.
         economic=Path('services/api/migrations/versions/0009_economic_ledger_core.py').read_text()
         self.assertIn(f'ADD CONSTRAINT {additive_execution_constraint}',economic)
         admission=Path('services/api/migrations/versions/0013_provider_neutral_admission.py').read_text()
         self.assertIn(f'ADD CONSTRAINT {additive_admission_constraint}',admission)
+        openai=Path('services/api/migrations/versions/0015_openai_data_transmission.py').read_text()
+        self.assertIn(f'ADD CONSTRAINT {additive_openai_binding_constraint}',openai)
         self.assertIn('NOT VALID',admission)
         self.assertEqual(text.count('CREATE POLICY '),4);self.assertNotIn('NOT EXISTS',text)
         self.assertNotIn('SECURITY DEFINER',text)

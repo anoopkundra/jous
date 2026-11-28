@@ -58,6 +58,28 @@ TASK_CHECKS = {
      " AND token_bound_evidence->>'verification_status' = 'VERIFIED'))",
  'ck_tasks_json_bounds': ' AND '.join(f'octet_length({c}::text) <= 131072' for c in ('context_package','request_parameters','token_bound_evidence')),
  'ck_tasks_admission_authority': "request_parameters ? 'admission_authority' AND jsonb_typeof(request_parameters->'admission_authority') = 'object' AND request_parameters->'admission_authority' ?& ARRAY['schema_version','authority_type','authority_id','authority_version','compatibility','context_sha256','request_context_sha256','context_bound','economic_quantity','evidence_provenance','evidence_sha256'] AND octet_length((request_parameters->'admission_authority')::text) <= 8192",
+ 'ck_tasks_openai_route_binding': (
+     "(token_bound_method <> 'OPENAI_RESPONSES_INPUT_COUNT_V1' OR (token_bound_evidence ?& ARRAY["
+     "'provider_id','authorization_type','provider_model_id','logical_capability','logical_model_id','route_id',"
+     "'route_version','request_format_id','transmission_authorization_id','transmission_authorization_version',"
+     "'transmission_policy_version','credential_version'] AND logical_model_id='jous.text.general.v1' "
+     "AND underlying_provider='openai' AND token_bound_evidence->>'provider_id'='openai' "
+     "AND token_bound_evidence->>'authorization_type'='API_KEY' "
+     "AND token_bound_evidence->>'provider_model_id'='gpt-6.2-sol' "
+     "AND token_bound_evidence->>'model_id'='gpt-6.2-sol' "
+     "AND token_bound_evidence->>'logical_capability'='jous.text.general.v1' "
+     "AND token_bound_evidence->>'logical_model_id'='jous.text.general.v1' "
+     "AND token_bound_evidence->>'route_id'='openai.gpt-6-2-sol.customer-direct.v1' "
+     "AND token_bound_evidence->>'route_version'='1' "
+     "AND token_bound_evidence->>'request_format_id'='responses-system-user-text-v1' "
+     "AND token_bound_evidence->>'transmission_policy_version'='jous.openai.data-transmission.v1' "
+     "AND token_bound_evidence->>'credential_version' ~ '^[1-9][0-9]{0,8}$' "
+     "AND token_bound_evidence->>'transmission_authorization_id' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' "
+     "AND token_bound_evidence->>'transmission_authorization_version' ~ '^[1-9][0-9]{0,8}$' "
+     "AND token_bound_evidence->>'context_capacity'='32768' "
+     "AND token_bound_evidence->>'output_allowance'='1024' "
+     "AND CASE WHEN token_bound_evidence->>'provider_count' ~ '^(0|[1-9][0-9]{0,4})$' "
+     "THEN (token_bound_evidence->>'provider_count')::numeric<=31744 ELSE false END))"),
  'ck_tasks_token_bounds': "((token_bound_method = 'LOCAL_PROVISIONAL' AND input_token_upper_bound BETWEEN 0 AND 28467 AND output_allowance = 1024 AND safety_margin = 3277 AND input_token_upper_bound + output_allowance + safety_margin <= 32768) OR (token_bound_method = 'OPENAI_RESPONSES_INPUT_COUNT_V1' AND input_token_upper_bound >= 0 AND output_allowance BETWEEN 1 AND 32768 AND safety_margin = 0 AND token_bound_evidence->'output_allowance' = to_jsonb(output_allowance) AND CASE WHEN jsonb_typeof(token_bound_evidence->'provider_count') = 'number' AND token_bound_evidence->>'provider_count' ~ '^(0|[1-9][0-9]{0,9})$' AND jsonb_typeof(token_bound_evidence->'context_capacity') = 'number' AND token_bound_evidence->>'context_capacity' ~ '^[1-9][0-9]{0,9}$' THEN (token_bound_evidence->>'provider_count')::numeric <= 2147483647 AND input_token_upper_bound::numeric = (token_bound_evidence->>'provider_count')::numeric AND input_token_upper_bound::numeric + output_allowance <= (token_bound_evidence->>'context_capacity')::numeric ELSE false END))",
  'ck_tasks_deadline_order': "isfinite(created_at) AND isfinite(dispatch_deadline_at) AND dispatch_deadline_at > created_at AND dispatch_deadline_at <= created_at + interval '40 seconds'",
 }
