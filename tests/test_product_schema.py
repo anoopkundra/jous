@@ -30,7 +30,7 @@ class ProductSchemaTests(unittest.TestCase):
             self.assertEqual(str(table.c[stamp].server_default.arg),'statement_timestamp()')
             self.assertTrue(table.c[stamp].type.timezone)
         self.assertNotIn('status',tasks.c)
-        self.assertTrue(all(not c.nullable for c in tasks.c))
+        self.assertEqual({c.name for c in tasks.c if c.nullable}, {'tokenizer_manifest_sha256'})
         nullable={'response_text','reported_model_id','reported_provider_id','provider_request_id',
                   'provider_response_id','finish_reason','usage','error_code','request_started_at','response_received_at',
                   'credential_authority_ref'}
@@ -77,9 +77,10 @@ class ProductSchemaTests(unittest.TestCase):
         self.assertEqual(set(executions.indexes),set())
     def test_exact_linear_migration_chain(self):
         scripts=ScriptDirectory.from_config(Config(str(INI)))
-        self.assertEqual(scripts.get_heads(),['0013_provider_neutral_admission'])
+        self.assertEqual(scripts.get_heads(),['0014_openai_input_count'])
         revisions=list(scripts.walk_revisions())
         self.assertEqual([(r.revision,r.down_revision) for r in revisions],[
+            ('0014_openai_input_count','0013_provider_neutral_admission'),
             ('0013_provider_neutral_admission','0012_provider_connections'),
             ('0012_provider_connections','0011_pre_dispatch_auth'),
             ('0011_pre_dispatch_auth','0010_reconciliation_evidence'),

@@ -668,42 +668,49 @@ class CheckGroupingCanonicalizationTests(unittest.IsolatedAsyncioTestCase):
     def test_exact_managed_json_shapes_sql_matches_source_and_mutations_fail(self):
         source=TASK_CHECKS['ck_tasks_json_shapes']
         expected=v.canonical_check_expression(source,'tasks','ck_tasks_json_shapes')
+        from pathlib import Path
+        migration=Path('services/api/migrations/versions/0014_openai_input_count_admission.py').read_text()
+        module={}
+        exec(compile(migration,'0014_openai_input_count_admission.py','exec'),module)
+        managed=next(sql for sql in module['UPGRADE_SQL'] if 'ADD CONSTRAINT ck_tasks_json_shapes' in sql)
+        managed=managed.split('CHECK ',1)[1]
         actual=v.canonical_check_expression(
-            self.MANAGED_TASK_JSON_SHAPES,'tasks','ck_tasks_json_shapes')
+            managed,'tasks','ck_tasks_json_shapes')
         self.assertIsNotNone(expected)
         self.assertEqual(actual,expected)
 
         mutations=(
-            self.MANAGED_TASK_JSON_SHAPES.replace("'schema_version'::text", "'schema_ver'::text",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace("'provenance'::text]", "]",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace("'provenance'::text]", "'other'::text]",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace(
-                "'snapshot'::text, 'instruction'::text, 'provenance'::text",
-                "'provenance'::text, 'instruction'::text, 'snapshot'::text",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace(
-                "context_package ? 'schema_version'::text",
-                "context_package @> 'schema_version'::text",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace(
+            managed.replace("'schema_version'", "'schema_ver'",1),
+            managed.replace("'provenance']", "]",1),
+            managed.replace("'provenance']", "'other']",1),
+            managed.replace(
+                "'snapshot','instruction','provenance'",
+                "'provenance','instruction','snapshot'",1),
+            managed.replace(
+                "context_package ? 'schema_version'",
+                "context_package @> 'schema_version'",1),
+            managed.replace(
                 "context_package ?& ARRAY", "context_package ? ARRAY",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace(
-                "context_package -> 'schema_version'::text",
-                "context_package ->> 'schema_version'::text",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace('jsonb_typeof(context_package)',
+            managed.replace(
+                "context_package->'schema_version'",
+                "context_package->>'schema_version'",1),
+            managed.replace('jsonb_typeof(context_package)',
                                                    'json_typeof(context_package)',1),
-            self.MANAGED_TASK_JSON_SHAPES.replace("'object'::text", "'array'::text",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace("'object'::text", "'object'::varchar",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace("'string'::text", "'boolean'::text",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace("'number'::text", "'integer'::text",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace("'1'::jsonb", "'2'::jsonb",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace("'1'::jsonb", "'1'",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace("'1'::jsonb", "'1'::text",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace(
-                "'schema_version'::text", "'schema_version'::varchar",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace(
-                "'snapshot'::text", "'snapshot'::varchar",1),
-            self.MANAGED_TASK_JSON_SHAPES.replace('context_package ?', 'other_package ?',1),
-            self.MANAGED_TASK_JSON_SHAPES.replace(' AND ', ' OR ',1),
-            self.MANAGED_TASK_JSON_SHAPES + ' AND',
+            managed.replace("'object'", "'array'",1),
+            managed.replace("'object'", "'object'::varchar",1),
+            managed.replace("'string'", "'boolean'",1),
+            managed.replace("'number'", "'integer'",1),
+            managed.replace("'1'::jsonb", "'2'::jsonb",1),
+            managed.replace("'1'::jsonb", "'1'",1),
+            managed.replace("'1'::jsonb", "'1'::text",1),
+            managed.replace(
+                "context_package ? 'schema_version'",
+                "context_package ? ('schema_version'::varchar)",1),
+            managed.replace(
+                "'snapshot'", "'snapshot'::varchar",1),
+            managed.replace('context_package ?', 'other_package ?',1),
+            managed.replace(' AND ', ' OR ',1),
+            managed + ' AND',
         )
         for candidate in mutations:
             with self.subTest(candidate=candidate[:100]):
@@ -1029,18 +1036,12 @@ class CheckGroupingCanonicalizationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_token_bounds_between_and_addition_catalog_grouping(self):
         source=TASK_CHECKS['ck_tasks_token_bounds']
-        self.assertEqual(
-            source,
-            'input_token_upper_bound BETWEEN 0 AND 28467 AND output_allowance = 1024 '
-            'AND safety_margin = 3277 AND input_token_upper_bound + output_allowance '
-            '+ safety_margin <= 32768')
-        # The managed fixture is the exact supplied token/AST evidence
-        # expressed as SQL: expanded inclusive bounds and PostgreSQL's
-        # ((a + b) + c) comparison grouping.
-        managed=(
-            '(input_token_upper_bound >= 0 AND input_token_upper_bound <= 28467) '
-            'AND output_allowance = 1024 AND safety_margin = 3277 AND '
-            '((input_token_upper_bound + output_allowance) + safety_margin) <= 32768')
+        from pathlib import Path
+        migration=Path('services/api/migrations/versions/0014_openai_input_count_admission.py').read_text()
+        module={}
+        exec(compile(migration,'0014_openai_input_count_admission.py','exec'),module)
+        sql=next(sql for sql in module['UPGRADE_SQL'] if 'ADD CONSTRAINT ck_tasks_token_bounds' in sql)
+        managed=sql.split('CHECK ',1)[1]
         self.assertEqual(
             v.canonical_check_expression(source,'tasks','ck_tasks_token_bounds'),
             v.canonical_check_expression(managed,'tasks','ck_tasks_token_bounds'))

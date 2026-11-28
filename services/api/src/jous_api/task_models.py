@@ -28,7 +28,7 @@ def required_identifier(name):
 
 
 TASK_CHECKS = {
- 'ck_tasks_hash_lengths': ' AND '.join(f'octet_length({c}) = 32' for c in ('request_sha256','context_sha256','tokenizer_manifest_sha256')),
+ 'ck_tasks_hash_lengths': "octet_length(request_sha256) = 32 AND octet_length(context_sha256) = 32 AND ((token_bound_method = 'LOCAL_PROVISIONAL' AND octet_length(tokenizer_manifest_sha256) = 32) OR (token_bound_method = 'OPENAI_RESPONSES_INPUT_COUNT_V1' AND tokenizer_manifest_sha256 IS NULL))",
  'ck_tasks_prompt_bounds': 'length(btrim(prompt)) > 0 AND octet_length(prompt) <= 8192',
  'ck_tasks_identifier_bounds': ' AND '.join(required_identifier(c) for c in TASK_IDENTIFIERS),
  'ck_tasks_json_shapes': " AND ".join(
@@ -44,14 +44,21 @@ TASK_CHECKS = {
      " AND jsonb_typeof(request_parameters->'route_snapshot') = 'object'"
      " AND jsonb_typeof(request_parameters->'limits') = 'object'"
      " AND jsonb_typeof(request_parameters->'execution') = 'object'"
-     " AND token_bound_evidence ?& ARRAY['asset_revision','asset_hashes','method','template_branch','input_token_upper_bound','context_capacity','output_allowance','safety_margin','hosted_authority_state']"
+     " AND ((token_bound_method = 'LOCAL_PROVISIONAL' AND token_bound_evidence ?& ARRAY['asset_revision','asset_hashes','method','template_branch','input_token_upper_bound','context_capacity','output_allowance','safety_margin','hosted_authority_state']"
      " AND jsonb_typeof(token_bound_evidence->'asset_hashes') = 'object'"
      " AND jsonb_typeof(token_bound_evidence->'context_capacity') = 'number'"
      " AND jsonb_typeof(token_bound_evidence->'method') = 'string'"
-     " AND jsonb_typeof(token_bound_evidence->'hosted_authority_state') = 'string'",
+     " AND jsonb_typeof(token_bound_evidence->'hosted_authority_state') = 'string') OR "
+     "(token_bound_method = 'OPENAI_RESPONSES_INPUT_COUNT_V1' AND token_bound_evidence ?& ARRAY['schema_version','operation','model_id','request_sha256','context_sha256','provider_count','response_object','connection_id','credential_version','preflight_expires_at','preflight_authorization_sha256','verification_status','output_allowance','context_capacity']"
+     " AND jsonb_typeof(token_bound_evidence->'provider_count') = 'number'"
+     " AND jsonb_typeof(token_bound_evidence->'output_allowance') = 'number'"
+     " AND jsonb_typeof(token_bound_evidence->'context_capacity') = 'number'"
+     " AND token_bound_evidence->>'operation' = 'OPENAI_INPUT_COUNT'"
+     " AND token_bound_evidence->>'response_object' = 'response.input_tokens'"
+     " AND token_bound_evidence->>'verification_status' = 'VERIFIED'))",
  'ck_tasks_json_bounds': ' AND '.join(f'octet_length({c}::text) <= 131072' for c in ('context_package','request_parameters','token_bound_evidence')),
  'ck_tasks_admission_authority': "request_parameters ? 'admission_authority' AND jsonb_typeof(request_parameters->'admission_authority') = 'object' AND request_parameters->'admission_authority' ?& ARRAY['schema_version','authority_type','authority_id','authority_version','compatibility','context_sha256','request_context_sha256','context_bound','economic_quantity','evidence_provenance','evidence_sha256'] AND octet_length((request_parameters->'admission_authority')::text) <= 8192",
- 'ck_tasks_token_bounds': 'input_token_upper_bound BETWEEN 0 AND 28467 AND output_allowance = 1024 AND safety_margin = 3277 AND input_token_upper_bound + output_allowance + safety_margin <= 32768',
+ 'ck_tasks_token_bounds': "((token_bound_method = 'LOCAL_PROVISIONAL' AND input_token_upper_bound BETWEEN 0 AND 28467 AND output_allowance = 1024 AND safety_margin = 3277 AND input_token_upper_bound + output_allowance + safety_margin <= 32768) OR (token_bound_method = 'OPENAI_RESPONSES_INPUT_COUNT_V1' AND input_token_upper_bound >= 0 AND output_allowance BETWEEN 1 AND 32768 AND safety_margin = 0 AND token_bound_evidence->'output_allowance' = to_jsonb(output_allowance) AND CASE WHEN jsonb_typeof(token_bound_evidence->'provider_count') = 'number' AND token_bound_evidence->>'provider_count' ~ '^(0|[1-9][0-9]{0,9})$' AND jsonb_typeof(token_bound_evidence->'context_capacity') = 'number' AND token_bound_evidence->>'context_capacity' ~ '^[1-9][0-9]{0,9}$' THEN (token_bound_evidence->>'provider_count')::numeric <= 2147483647 AND input_token_upper_bound::numeric = (token_bound_evidence->>'provider_count')::numeric AND input_token_upper_bound::numeric + output_allowance <= (token_bound_evidence->>'context_capacity')::numeric ELSE false END))",
  'ck_tasks_deadline_order': "isfinite(created_at) AND isfinite(dispatch_deadline_at) AND dispatch_deadline_at > created_at AND dispatch_deadline_at <= created_at + interval '40 seconds'",
 }
 EXECUTION_CHECKS = {
@@ -85,7 +92,8 @@ def table_columns(names, uuid_names, hashes=(), json_names=(), integers=(), time
 tasks = sa.Table('tasks', Base.metadata,
     *table_columns(TASK_COLUMNS, ('id','organization_id','project_id','actor_user_id','client_request_id','dispatch_claim_id'),
         ('request_sha256','context_sha256','tokenizer_manifest_sha256'), ('context_package','request_parameters','token_bound_evidence'),
-        ('input_token_upper_bound','output_allowance','safety_margin'), ('dispatch_deadline_at','created_at'), default='created_at'),
+        ('input_token_upper_bound','output_allowance','safety_margin'), ('dispatch_deadline_at','created_at'),
+        nullable=('tokenizer_manifest_sha256',), default='created_at'),
     sa.PrimaryKeyConstraint('id', name='pk_tasks'),
     sa.UniqueConstraint('organization_id','project_id','actor_user_id','client_request_id',name='uq_tasks_request'),
     sa.UniqueConstraint('dispatch_claim_id',name='uq_tasks_dispatch_claim_id'),
