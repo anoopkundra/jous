@@ -8,10 +8,12 @@ export function AppShell({
   children,
 }: {
   identityLabel: string;
-  activePage: "overview" | "projects";
+  activePage: "overview" | "projects" | "providers";
   children: ReactNode;
 }) {
   const overviewActive = activePage === "overview";
+  const projectsActive = activePage === "projects";
+  const providersActive = activePage === "providers";
   return (
     <div className="app-shell">
       <header className="app-header">
@@ -31,9 +33,13 @@ export function AppShell({
           className={`primary-nav-link${overviewActive ? " active" : ""}`}>
           Overview
         </Link>
-        <Link href="/projects" aria-current={!overviewActive ? "page" : undefined}
-          className={`primary-nav-link${!overviewActive ? " active" : ""}`}>
+        <Link href="/projects" aria-current={projectsActive ? "page" : undefined}
+          className={`primary-nav-link${projectsActive ? " active" : ""}`}>
           Projects
+        </Link>
+        <Link href="/providers" aria-current={providersActive ? "page" : undefined}
+          className={`primary-nav-link${providersActive ? " active" : ""}`}>
+          Providers
         </Link>
       </nav>
 
@@ -46,10 +52,15 @@ export function AppShell({
               <span className="nav-mark" aria-hidden="true">O</span>
               Overview
             </Link>
-            <Link href="/projects" aria-current={!overviewActive ? "page" : undefined}
-              className={`primary-nav-link${!overviewActive ? " active" : ""}`}>
+            <Link href="/projects" aria-current={projectsActive ? "page" : undefined}
+              className={`primary-nav-link${projectsActive ? " active" : ""}`}>
               <span className="nav-mark" aria-hidden="true">P</span>
               Projects
+            </Link>
+            <Link href="/providers" aria-current={providersActive ? "page" : undefined}
+              className={`primary-nav-link${providersActive ? " active" : ""}`}>
+              <span className="nav-mark" aria-hidden="true">↗</span>
+              Providers
             </Link>
           </nav>
           <div className="sidebar-note">

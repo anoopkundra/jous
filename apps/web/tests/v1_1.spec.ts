@@ -20,6 +20,7 @@ let authRequests: string[] = [];
 let abortedAuth = 0;
 let auth: http.Server; let api: http.Server; let web: ChildProcess;
 let projects: { id: string; name: string; description: string | null; status: string; created_at: string; updated_at: string }[] = [];
+let providerConnections: { id: string; provider_id: "openai"; authorization_type: "API_KEY"; status: "ACTIVE" | "REVOKED"; validation_status: "NOT_VALIDATED"; credential_version: number; display_label: string | null; created_at: string; updated_at: string; last_validated_at: null; revoked_at: string | null }[] = [];
 type EconomicsFixture = { project_id: string; task_count: number; execution_count: number; usage_status: 'AVAILABLE' | 'PARTIAL' | 'UNAVAILABLE'; usage_event_count: number; input_tokens: number | null; output_tokens: number | null; total_tokens: number | null; economic_status: 'NO_EXECUTION' | 'NO_EVIDENCE' | 'INCOMPLETE' | 'UNAVAILABLE' | 'MISSING_PRICING' | 'COMPUTED' | 'PARTIAL'; computed_cost_usd: string | null; cost_bearer: 'JOUS_BORNE' | 'CUSTOMER_DIRECT' | null; receipt_count: number; executed_supply: { logical_model_id: string; supplier_id: string; underlying_provider: string; reported_provider_id: string | null; route_id: string | null; execution_count: number }[] };
 let economics: EconomicsFixture;
 type OverviewFixture = { project_count: number; projects_truncated: boolean; task_count: number; tasks_truncated: boolean; execution_count: number; executions_truncated: boolean; usage_status: 'AVAILABLE' | 'PARTIAL' | 'UNAVAILABLE'; input_tokens: number | null; output_tokens: number | null; total_tokens: number | null; economic_status: 'NO_EXECUTION' | 'NO_EVIDENCE' | 'INCOMPLETE' | 'UNAVAILABLE' | 'COMPUTED' | 'PARTIAL'; computed_cost_usd: string | null; cost_bearer: 'JOUS_BORNE' | 'CUSTOMER_DIRECT' | null; evidence_truncated: boolean; models_truncated: boolean; providers_truncated: boolean; model_mix: { logical_model_id: string; execution_count: number }[]; provider_mix: { supplier_id: string; underlying_provider: string; reported_provider_id: string | null; execution_count: number }[]; recent_projects: { project_id: string; project_name: string; created_at: string }[] };
@@ -59,12 +60,33 @@ test.beforeAll(async () => {
   });
   api = http.createServer(async (req, res) => {
     let body = ""; for await (const chunk of req) body += chunk;
-    observations.push({ method: req.method!, url: req.url!, headers: req.headers, body });
+    const observedBody = req.url?.startsWith("/api/providers/openai/connections") && body
+      ? JSON.stringify({ ...JSON.parse(body), credential: "[REDACTED]" }) : body;
+    observations.push({ method: req.method!, url: req.url!, headers: req.headers, body: observedBody });
     if (!req.headers.authorization?.startsWith("Bearer ey")) return json(res, 401, {});
     if (rejectIdentity) return json(res, 401, { error: { message: "internal_fixture_unmapped_disabled" } });
     const taskBase = "/api/projects/" + projectId + "/tasks";
     if (req.url === "/api/projects/" + projectId + "/economics" && req.method === "GET") return json(res, 200, economics);
     if (req.url === "/api/overview" && req.method === "GET") return json(res, 200, overview);
+    if (req.url === "/api/providers/openai/connections" && req.method === "GET") return json(res, 200, { connections: providerConnections });
+    if (req.url === "/api/providers/openai/connections" && req.method === "POST") {
+      const data = JSON.parse(body); const stamp = new Date().toISOString();
+      const value = { id: "55555555-5555-4555-8555-555555555555", provider_id: "openai" as const,
+        authorization_type: "API_KEY" as const, status: "ACTIVE" as const, validation_status: "NOT_VALIDATED" as const,
+        credential_version: 1, display_label: data.display_label, created_at: stamp, updated_at: stamp,
+        last_validated_at: null, revoked_at: null };
+      providerConnections = [value]; return json(res, 201, value);
+    }
+    const rotate = req.url?.match(/^\/api\/providers\/openai\/connections\/([0-9a-f-]+)\/credential$/);
+    if (rotate && req.method === "PUT") {
+      providerConnections = providerConnections.map((item) => ({ ...item, credential_version: item.credential_version + 1 }));
+      return json(res, 200, providerConnections[0]);
+    }
+    const revoke = req.url?.match(/^\/api\/providers\/openai\/connections\/([0-9a-f-]+)\/revoke$/);
+    if (revoke && req.method === "POST") {
+      providerConnections = providerConnections.map((item) => ({ ...item, status: "REVOKED", revoked_at: new Date().toISOString() }));
+      return json(res, 200, providerConnections[0]);
+    }
     if (req.url === taskBase + "/options") return json(res, 200, { routes: [{ route_id: "offline-fixture", logical_model_id: "offline-fixture", real_execution_eligible: false }], execution_available: false });
     if (req.url === taskBase && req.method === "GET") return json(res, 200, { tasks: [], next_cursor: null });
     if (req.url === "/api/me") return json(res, 200, { user_id: uid, organization: { id: org, name: "First organization" } });
@@ -109,7 +131,7 @@ test.afterAll(async () => {
   }
   await Promise.all([auth, api].filter(Boolean).map((s) => new Promise<void>((resolve) => { s.close(() => resolve()); s.closeAllConnections(); })));
 });
-test.beforeEach(async ({ page }) => { projects = []; observations = []; rejectIdentity = false; stalledAuth = ""; authRequests = []; abortedAuth = 0;
+test.beforeEach(async ({ page }) => { projects = []; providerConnections = []; observations = []; rejectIdentity = false; stalledAuth = ""; authRequests = []; abortedAuth = 0;
   economics = { project_id: projectId, task_count: 0, execution_count: 0, usage_status: 'UNAVAILABLE', usage_event_count: 0, input_tokens: null, output_tokens: null, total_tokens: null, economic_status: 'NO_EXECUTION', computed_cost_usd: null, cost_bearer: null, receipt_count: 0, executed_supply: [] };
   overview = { project_count: 0, projects_truncated: false, task_count: 0, tasks_truncated: false, execution_count: 0, executions_truncated: false, usage_status: 'UNAVAILABLE', input_tokens: null, output_tokens: null, total_tokens: null, economic_status: 'NO_EXECUTION', computed_cost_usd: null, cost_bearer: null, evidence_truncated: false, models_truncated: false, providers_truncated: false, model_mix: [], provider_mix: [], recent_projects: [] };
   await page.route("**/*", (route) => { const u = new URL(route.request().url()); return ["127.0.0.1", "localhost"].includes(u.hostname) ? route.continue() : route.abort(); }); });
@@ -117,6 +139,7 @@ async function login(page: Page) { await page.goto("/login"); await page.getByLa
 
 test("unauthenticated redirects and invalid sign-in fails safely", async ({ page }) => {
   await page.goto("/projects"); await expect(page).toHaveURL(/\/login$/);
+  await page.goto("/providers"); await expect(page).toHaveURL(/\/login$/);
   await page.goto("/"); await expect(page).toHaveURL(/\/login$/);
   await page.getByLabel("Email address").fill("first@example.test"); await page.getByLabel("Password", { exact: true }).fill("incorrect"); await page.getByRole("button", { name: "Sign in", exact: true }).click(); await expect(page.locator('form [role="alert"]')).toHaveText("We couldn't sign you in. Check your details and try again.");
 });
@@ -127,10 +150,41 @@ test("authenticated root opens truthful Overview with only implemented navigatio
   await expect(page.getByText(/\$0/)).toHaveCount(0);
   await expect(page.getByRole("link", { name: "Overview", exact: true })).toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("link", { name: "Projects", exact: true })).toBeVisible();
-  for (const hidden of ["Usage", "Spend", "Savings", "Rewards", "Providers", "Settings"]) {
+  await expect(page.getByRole("link", { name: "Providers", exact: true })).toBeVisible();
+  for (const hidden of ["Usage", "Spend", "Savings", "Rewards", "Settings"]) {
     await expect(page.getByRole("link", { name: hidden, exact: true })).toHaveCount(0);
   }
   expect(observations.some((request) => request.url === "/api/overview")).toBe(true);
+});
+test("Providers manages OpenAI credentials without exposing secret or adding fake integrations", async ({ page }) => {
+  const sentinel = "JOUS_TEST_SECRET_DO_NOT_USE_A1b2C3d4";
+  await login(page); await page.getByRole("link", { name: "Providers", exact: true }).click();
+  await expect(page).toHaveURL(/\/providers$/);
+  await expect(page.getByRole("heading", { name: "Providers", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "OpenAI", exact: true })).toBeVisible();
+  for (const unimplemented of ["Anthropic", "Gemini", "Savings", "Rewards", "Usage", "Spend", "Settings"]) {
+    await expect(page.getByText(unimplemented, { exact: true })).toHaveCount(0);
+  }
+  await expect(page.getByRole("link", { name: "Providers", exact: true })).toHaveAttribute("aria-current", "page");
+  await page.getByRole("button", { name: "Connect OpenAI" }).click();
+  const field = page.getByLabel("OpenAI API credential");
+  await expect(field).toHaveAttribute("type", "password");
+  await field.fill(sentinel); await page.getByRole("button", { name: "Save connection" }).click();
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(page.getByText(/has not been contacted to validate/)).toBeVisible();
+  await expect(page.getByLabel("OpenAI API credential")).toHaveCount(0);
+  expect(await page.locator("body").innerText()).not.toContain(sentinel);
+  const sentRequest = observations.find((item) => item.url === "/api/providers/openai/connections" && item.method === "POST");
+  expect(sentRequest?.body).not.toContain(sentinel);
+  expect(sentRequest?.body).toContain("[REDACTED]");
+  await page.getByRole("button", { name: "Replace credential" }).click();
+  await page.getByLabel("OpenAI API credential").fill(sentinel);
+  await page.getByRole("button", { name: "Replace credential", exact: true }).last().click();
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Disconnect" }).click();
+  await expect(page.getByRole("button", { name: "Connect OpenAI" })).toBeVisible();
+  await expect(page.getByText(/This OpenAI connection is disconnected/)).toBeVisible();
+  expect(await page.locator("body").innerText()).not.toContain(sentinel);
 });
 test("Overview preserves partial evidence and computed-cost provenance", async ({ page }) => {
   await login(page);

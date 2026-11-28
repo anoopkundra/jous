@@ -100,7 +100,7 @@ class UsageEventMigrationTests(unittest.TestCase):
 
     def test_one_linear_migration_head(self):
         scripts = ScriptDirectory.from_config(Config(str(ROOT / "services/api/alembic.ini")))
-        self.assertEqual(scripts.get_heads(), ["0011_pre_dispatch_auth"])
+        self.assertEqual(scripts.get_heads(), ["0012_provider_connections"])
         self.assertEqual(scripts.get_revision("0007_usage_events").down_revision, "0006_snapshot_binding")
         self.assertEqual(scripts.get_revision("0008_usage_event_acl_hardening").down_revision,
                          "0007_usage_events")

@@ -3,7 +3,7 @@ from .main import create_app
 from .product_api import router
 from .task_api import router as task_router
 from .database import Database
-from .usage_event_validation import validate_current_economic_runtime
+from .provider_connection_validation import validate_current_provider_connection_runtime
 from .task_service import SQLTaskStore
 from .execution_service import ExecutionService
 from .economic_dispatch_authorization import EconomicDispatchAuthorizer
@@ -12,6 +12,8 @@ from .hf_credential_resolver import HuggingFaceCredentialResolver
 from .openrouter_credential_resolver import OpenRouterCredentialResolver
 from .vercel_gateway_credential_resolver import VercelGatewayCredentialResolver
 from .deepinfra_credential_resolver import DeepInfraCredentialResolver
+from .credential_authority import GoogleSecretManagerAuthority, UnconfiguredCredentialAuthority
+from .provider_connections_api import router as provider_connections_router
 from jous_supply.hugging_face import HuggingFaceAdapter
 from jous_supply.openrouter import OpenRouterAdapter, OPENROUTER_OFFLINE_ROUTE
 from jous_supply.vercel_gateway import VercelGatewayAdapter, VERCEL_GATEWAY_OFFLINE_ROUTE
@@ -22,9 +24,14 @@ from .supplier_dispatch import (AdapterRegistration, SupplierAdapterRegistry,
 
 
 def create_product_app(settings=None):
-    app = create_app(settings, database_factory=lambda settings: Database(settings, validator=validate_current_economic_runtime))
+    app = create_app(settings, database_factory=lambda settings: Database(settings, validator=validate_current_provider_connection_runtime))
     app.include_router(router)
     app.include_router(task_router)
+    app.include_router(provider_connections_router)
+    app.state.provider_credential_authority = (
+        GoogleSecretManagerAuthority(app.state.settings.google_cloud_project_id)
+        if app.state.settings.google_cloud_project_id else UnconfiguredCredentialAuthority()
+    )
     authorizer = EconomicDispatchAuthorizer(app.state.settings)
     economic_processor = EconomicPostExecutionProcessor(app.state.settings)
     hf_credential_resolver = HuggingFaceCredentialResolver(

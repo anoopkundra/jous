@@ -16,12 +16,18 @@ class Action(StrEnum):
     UPDATE_PROJECT = "project.update"
     ARCHIVE_PROJECT = "project.archive"
     READ_OWN_MEMBERSHIP = "membership.read_own"
+    LIST_PROVIDER_CONNECTIONS = "provider_connection.list"
+    CREATE_PROVIDER_CONNECTION = "provider_connection.create"
+    ROTATE_PROVIDER_CONNECTION = "provider_connection.rotate"
+    REVOKE_PROVIDER_CONNECTION = "provider_connection.revoke"
 
 
 MEMBER_ACTIONS = frozenset({Action.READ_ORGANIZATION, Action.LIST_PROJECTS,
-    Action.CREATE_PROJECT, Action.READ_PROJECT, Action.UPDATE_PROJECT, Action.READ_OWN_MEMBERSHIP})
+    Action.CREATE_PROJECT, Action.READ_PROJECT, Action.UPDATE_PROJECT, Action.READ_OWN_MEMBERSHIP,
+    Action.LIST_PROVIDER_CONNECTIONS})
 ROLE_ACTIONS = MappingProxyType({"member": MEMBER_ACTIONS, "owner": MEMBER_ACTIONS | {
-    Action.UPDATE_ORGANIZATION_NAME, Action.ARCHIVE_PROJECT}})
+    Action.UPDATE_ORGANIZATION_NAME, Action.ARCHIVE_PROJECT, Action.CREATE_PROVIDER_CONNECTION,
+    Action.ROTATE_PROVIDER_CONNECTION, Action.REVOKE_PROVIDER_CONNECTION}})
 KNOWN_ROLES = tuple(ROLE_ACTIONS)
 PROJECT_ACTIONS = frozenset({Action.READ_PROJECT, Action.UPDATE_PROJECT, Action.ARCHIVE_PROJECT})
 

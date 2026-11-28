@@ -209,12 +209,15 @@ async def validate_usage_event_runtime(connection, *, stage_observer=None):
         raise DatabaseUnavailable("Usage-event database safety check failed") from None
 
 
-async def validate_economic_usage_event_runtime(connection, *, stage_observer=None):
+async def validate_economic_usage_event_runtime(connection, *, stage_observer=None,
+                                               expected_revision="0009_economic_ledger_core",
+                                               provider_connections=False):
     """Validate the unchanged V1.4B contract plus exact V1.4C source reads."""
     try:
         await validate_route_economics_runtime(connection,
-            expected_revision="0009_economic_ledger_core", usage_events=True,
-            economic_processor=True, stage_observer=stage_observer)
+            expected_revision=expected_revision, usage_events=True,
+            economic_processor=True, provider_connections=provider_connections,
+            stage_observer=stage_observer)
         relation = (await connection.execute(text(TABLE_SQL))).one_or_none()
         if relation != ("postgres", "r", True, True):
             raise ValueError()

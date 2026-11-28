@@ -773,20 +773,30 @@ async def validate_usage_events_product_runtime(connection, *, stage_observer=No
                                            successor=True, usage_events=True)
 
 
-async def validate_economic_ledger_product_runtime(connection, *, stage_observer=None):
+async def validate_economic_ledger_product_runtime(connection, *, stage_observer=None,
+                                                   expected_revision="0009_economic_ledger_core",
+                                                   provider_connections=False):
     """Run frozen product invariants at the exact V1.4C successor revision."""
     return await _validate_product_runtime(connection, stage_observer=stage_observer,
-                                           successor=True, usage_events=True, economic=True)
+                                           successor=True, usage_events=True, economic=True,
+                                           expected_revision=expected_revision,
+                                           provider_connections=provider_connections)
 
 
 async def _validate_product_runtime(connection, *, stage_observer=None, successor=False,
-                                    usage_events=False, economic=False):
+                                    usage_events=False, economic=False,
+                                    expected_revision="0009_economic_ledger_core",
+                                    provider_connections=False):
     try:
         with _validation_stage(stage_observer, 'FOUNDATION'):
             foundation = (validate_economic_ledger_foundation if economic else
                           validate_usage_events_foundation if usage_events else
                           validate_route_economics_foundation if successor else validate_product_foundation)
-            await foundation(connection)
+            if economic:
+                await foundation(connection, expected_revision=expected_revision,
+                                 provider_connections=provider_connections)
+            else:
+                await foundation(connection)
         async with catalog_resolution(connection):
             with _validation_stage(stage_observer, 'PRODUCT_RLS_ENCODING'):
                 if await connection.scalar(text("SELECT pg_catalog.current_setting('server_encoding') = 'UTF8' AND (SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname IN ('tasks','executions') AND c.relkind='r' AND c.relrowsecurity AND c.relforcerowsecurity) = 2")) is not True:

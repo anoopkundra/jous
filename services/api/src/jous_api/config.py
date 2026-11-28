@@ -1,6 +1,7 @@
 """Environment-only configuration; constructing settings never connects services."""
 
 import os
+import re
 from collections.abc import Mapping
 from typing import Literal
 from urllib.parse import urlsplit, unquote
@@ -30,6 +31,7 @@ class Settings(BaseModel):
     vercel_gateway_credential_authority_ref: str | None = Field(default=None, max_length=255, repr=False)
     deepinfra_api_key: SecretStr | None = Field(default=None, repr=False)
     deepinfra_credential_authority_ref: str | None = Field(default=None, max_length=255, repr=False)
+    google_cloud_project_id: str | None = Field(default=None, max_length=30)
     database_timeout_seconds: float = Field(default=5.0, ge=0.1, le=30, allow_inf_nan=False)
     database_security_validation_timeout_seconds: float = Field(default=20.0, ge=0.1, le=30, allow_inf_nan=False)
     database_ca_file: str | None = Field(default=None, max_length=1024)
@@ -133,6 +135,13 @@ class Settings(BaseModel):
                 raise ValueError("DeepInfra credential configuration is invalid")
         return self
 
+    @model_validator(mode="after")
+    def validate_google_cloud_project(self):
+        if self.google_cloud_project_id is not None and not re.fullmatch(
+                r"[a-z][a-z0-9-]{4,28}[a-z0-9]", self.google_cloud_project_id):
+            raise ValueError("Invalid Google Cloud Secret Manager configuration")
+        return self
+
 
 class MigrationSettings(Settings):
     """Explicit admin-only settings type; never produced by runtime loading."""
@@ -157,6 +166,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         "vercel_gateway_credential_authority_ref": "JOUS_VERCEL_GATEWAY_CREDENTIAL_AUTHORITY_REF",
         "deepinfra_api_key": "JOUS_DEEPINFRA_API_KEY",
         "deepinfra_credential_authority_ref": "JOUS_DEEPINFRA_CREDENTIAL_AUTHORITY_REF",
+        "google_cloud_project_id": "JOUS_GOOGLE_CLOUD_PROJECT_ID",
         "database_timeout_seconds": "JOUS_DATABASE_TIMEOUT_SECONDS",
         "database_security_validation_timeout_seconds": "JOUS_DATABASE_SECURITY_VALIDATION_TIMEOUT_SECONDS",
         "database_ca_file": "JOUS_DATABASE_CA_FILE",

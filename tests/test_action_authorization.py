@@ -14,7 +14,8 @@ from jous_api.permissions import Action, PermissionService, permits
 class PermissionTests(unittest.IsolatedAsyncioTestCase):
     def test_complete_role_action_matrix_and_deferred_denial(self):
         member = {Action.READ_ORGANIZATION, Action.LIST_PROJECTS, Action.READ_PROJECT,
-                  Action.CREATE_PROJECT, Action.UPDATE_PROJECT, Action.READ_OWN_MEMBERSHIP}
+                  Action.CREATE_PROJECT, Action.UPDATE_PROJECT, Action.READ_OWN_MEMBERSHIP,
+                  Action.LIST_PROVIDER_CONNECTIONS}
         for action in Action:
             self.assertEqual(permits("member", action), action in member)
             self.assertTrue(permits("owner", action))

@@ -13,10 +13,11 @@ from test_schema_foundation import INI
 
 
 class ProductSchemaTests(unittest.TestCase):
-    def test_closed_v14_table_composition_and_orders(self):
+    def test_closed_product_table_composition_and_orders(self):
         self.assertEqual(set(Base.metadata.tables),{'public.'+n for n in
             ('users','organizations','organization_memberships','projects','tasks','executions','usage_events',
-             'supplier_funding_authorities','economic_receipts','ledger_accounts','ledger_transactions','ledger_entries')})
+             'supplier_funding_authorities','economic_receipts','ledger_accounts','ledger_transactions','ledger_entries',
+             'provider_connections','provider_connection_events')})
         self.assertEqual(tuple(tasks.columns.keys()),TASK_COLUMNS)
         self.assertEqual(tuple(executions.columns.keys()),EXECUTION_COLUMNS)
     def test_no_record_mutability_or_client_defaults(self):
@@ -76,9 +77,10 @@ class ProductSchemaTests(unittest.TestCase):
         self.assertEqual(set(executions.indexes),set())
     def test_exact_linear_migration_chain(self):
         scripts=ScriptDirectory.from_config(Config(str(INI)))
-        self.assertEqual(scripts.get_heads(),['0011_pre_dispatch_auth'])
+        self.assertEqual(scripts.get_heads(),['0012_provider_connections'])
         revisions=list(scripts.walk_revisions())
         self.assertEqual([(r.revision,r.down_revision) for r in revisions],[
+            ('0012_provider_connections','0011_pre_dispatch_auth'),
             ('0011_pre_dispatch_auth','0010_reconciliation_evidence'),
             ('0010_reconciliation_evidence','0009_economic_ledger_core'),
             ('0009_economic_ledger_core','0008_usage_event_acl_hardening'),

@@ -10,7 +10,7 @@ async function handle(request: Request, context: { params: Promise<{ path: strin
     const url = new URL(request.url);
     if ([...url.searchParams.keys()].some((key) => !["limit", "after"].includes(key)) || (url.search && !(request.method === "GET" && path.join("/") === "projects"))) throw new ApiError(422);
     let body: string | undefined;
-    if (request.method === "POST") {
+    if (request.method === "POST" || request.method === "PUT") {
       if (!unsafeRequestAllowed(request)) throw new ApiError(403);
       if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") throw new ApiError(415);
       try { body = new TextDecoder("utf-8", { fatal: true }).decode(await limitedBytes(request.body, 16384)); } catch { throw new ApiError(413); }
@@ -20,4 +20,4 @@ async function handle(request: Request, context: { params: Promise<{ path: strin
   } catch (error) { const status = error instanceof ApiError ? error.status : 503;
     return NextResponse.json({ error: { code: status === 401 ? "identity_required" : "resource_unavailable", message: "Project access unavailable" } }, { status, headers }); }
 }
-export { handle as GET, handle as POST };
+export { handle as GET, handle as POST, handle as PUT };

@@ -130,15 +130,19 @@ async def validate_usage_events_foundation(connection):
         usage_events=True)
 
 
-async def validate_economic_ledger_foundation(connection):
+async def validate_economic_ledger_foundation(connection, *, expected_revision="0009_economic_ledger_core",
+                                              provider_connections=False):
     """V1.4C successor retains runtime authority while admitting its exact revision."""
     return await _validate_foundation(connection, product=True,
-        product_state_check=ECONOMIC_LEDGER_STATE_CHECK, route_economics=True,
-        usage_events=True, economic_ledger=True)
+        product_state_check=ECONOMIC_LEDGER_STATE_CHECK.replace(
+            "0009_economic_ledger_core", expected_revision), route_economics=True,
+        usage_events=True, economic_ledger=True, provider_connections=provider_connections,
+    )
 
 
 async def _validate_foundation(connection, *, state=True, product=False, product_state_check=None,
-                               route_economics=False, usage_events=False, economic_ledger=False):
+                               route_economics=False, usage_events=False, economic_ledger=False,
+                               provider_connections=False):
     """Catalog/connectivity checks only; never reads domain rows or calls helpers."""
     try:
         async with catalog_resolution(connection):
@@ -196,6 +200,8 @@ async def _validate_foundation(connection, *, state=True, product=False, product
                     runtime_relations += ",'usage_events'"
                 if economic_ledger:
                     runtime_relations += ",'supplier_funding_authorities'"
+                if provider_connections:
+                    runtime_relations += ",'provider_connections','provider_connection_events'"
                 unrelated_safe = await connection.scalar(text("SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c "
                     "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
                     "CROSS JOIN (VALUES ('jous_runtime'),('jous_security_reader')) r(name) "
@@ -359,7 +365,24 @@ class Database:
                             await context.initialize()
                         session.info["jous_context"] = context
                         yield session
+                    # Lifecycle cleanup uses the already-committed metadata
+                    # decision; callbacks never affect transaction atomicity.
+                    callbacks = session.info.pop("jous_after_commit", [])
+                    session.info.pop("jous_after_rollback", None)
+                    for callback in callbacks:
+                        try:
+                            await callback()
+                        except Exception:
+                            # Callback owners are required to log only bounded events.
+                            pass
                 except BaseException as error:
+                    callbacks = session.info.pop("jous_after_rollback", [])
+                    session.info.pop("jous_after_commit", None)
+                    for callback in callbacks:
+                        try:
+                            await callback()
+                        except Exception:
+                            pass
                     # External binding keeps the connection checked out even after
                     # session rollback. Detach synchronously before asynchronous close:
                     # uncertain/contaminated connections can NEVER reenter the pool.

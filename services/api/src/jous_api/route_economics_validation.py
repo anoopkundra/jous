@@ -296,7 +296,8 @@ def _stage(observer, name):
 
 async def validate_route_economics_runtime(connection, *, stage_observer=None,
                                            expected_revision=EXPECTED_REVISION,
-                                           usage_events=False, economic_processor=False):
+                                           usage_events=False, economic_processor=False,
+                                           provider_connections=False):
     """Validate V1.3 additions after the unchanged V1.2 product validator.
 
     V1.3 CHECK constraints use the existing fail-closed CHECK AST with its
@@ -310,7 +311,12 @@ async def validate_route_economics_runtime(connection, *, stage_observer=None,
         product_validator = (validate_economic_ledger_product_runtime if economic_processor else
                              validate_usage_events_product_runtime if usage_events
                              else validate_route_economics_product_runtime)
-        await product_validator(connection, stage_observer=stage_observer)
+        if economic_processor and provider_connections:
+            await product_validator(connection, stage_observer=stage_observer,
+                                    expected_revision=expected_revision,
+                                    provider_connections=True)
+        else:
+            await product_validator(connection, stage_observer=stage_observer)
         async with catalog_resolution(connection):
             with _stage(stage_observer, "ROUTE_ECONOMICS_REVISION"):
                 if await connection.scalar(text(REVISION_SQL)) != expected_revision:
