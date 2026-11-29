@@ -1,4 +1,4 @@
-"""Non-dispatchable qualification contract for the first OpenAI route."""
+"""Exact OpenAI route contract; runtime authorities still gate each dispatch."""
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -19,9 +19,9 @@ class OpenAIRouteQualification:
     request_format_id: str = "responses-system-user-text-v1"
     admission_version: str = "openai.responses.count.v1"
     qualified_candidate: bool = True
-    production_executable: bool = False
-    real_execution_eligible: bool = False
-    dispatchable: bool = False
+    production_executable: bool = True
+    real_execution_eligible: bool = True
+    dispatchable: bool = True
     pricing_version_id: str | None = None
 
     @property
@@ -58,9 +58,9 @@ class OpenAIRouteQualification:
             admission_compatibility_id=_compatibility_id(route),
         )
 
-    def assert_non_dispatchable(self) -> None:
-        if self.production_executable or self.real_execution_eligible or self.dispatchable:
-            raise ValueError("OpenAI qualification is not an executable route")
+    def assert_runtime_gated(self) -> None:
+        if not (self.production_executable and self.real_execution_eligible and self.dispatchable):
+            raise ValueError("OpenAI route transport is unavailable")
 
 
 OPENAI_ROUTE_QUALIFICATION = OpenAIRouteQualification()

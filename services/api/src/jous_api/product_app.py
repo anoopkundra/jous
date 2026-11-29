@@ -1,4 +1,5 @@
 """Additive product composition. Start with uvicorn ... --factory."""
+import os
 from .main import create_app
 from .product_api import router
 from .task_api import router as task_router
@@ -13,6 +14,11 @@ from .openrouter_credential_resolver import OpenRouterCredentialResolver
 from .vercel_gateway_credential_resolver import VercelGatewayCredentialResolver
 from .deepinfra_credential_resolver import DeepInfraCredentialResolver
 from .credential_authority import GoogleSecretManagerAuthority, UnconfiguredCredentialAuthority
+from .openai_input_count import OpenAIInputCountPreflightAuthorizer, OpenAIResponsesInputCountHTTPClient
+from .openai_admission_runtime import OpenAIAdmissionRuntime
+from .openai_responses_credentials import OpenAIResponsesCredentialResolver
+from jous_supply.openai_responses import OpenAIResponsesAdapter
+from jous_supply.registry import OPENAI_CUSTOMER_DIRECT_ROUTE
 from .provider_connections_api import router as provider_connections_router
 from jous_supply.hugging_face import HuggingFaceAdapter
 from jous_supply.openrouter import OpenRouterAdapter, OPENROUTER_OFFLINE_ROUTE
@@ -73,12 +79,21 @@ def create_product_app(settings=None):
         VERCEL_GATEWAY_OFFLINE_ROUTE.route_id, VERCEL_GATEWAY_OFFLINE_ROUTE.supplier_id,
         VERCEL_GATEWAY_OFFLINE_ROUTE.underlying_provider, VercelGatewayAdapter()), AdapterRegistration(
         DEEPINFRA_DIRECT_OFFLINE_ROUTE.route_id, DEEPINFRA_DIRECT_OFFLINE_ROUTE.supplier_id,
-        DEEPINFRA_DIRECT_OFFLINE_ROUTE.underlying_provider, DeepInfraAdapter())))
+        DEEPINFRA_DIRECT_OFFLINE_ROUTE.underlying_provider, DeepInfraAdapter()), AdapterRegistration(
+        OPENAI_CUSTOMER_DIRECT_ROUTE.route_id, OPENAI_CUSTOMER_DIRECT_ROUTE.supplier_id,
+        OPENAI_CUSTOMER_DIRECT_ROUTE.underlying_provider, OpenAIResponsesAdapter())))
+    openai_admission = OpenAIAdmissionRuntime(
+        secret_authority=app.state.provider_credential_authority,
+        count_client=OpenAIResponsesInputCountHTTPClient(),
+        preflight_authorizer=OpenAIInputCountPreflightAuthorizer(os.urandom(32)))
     app.state.task_execution = ExecutionService(SQLTaskStore(app.state.database),
                                                 adapter_registry=adapters,
                                                 credential_resolver=credential_resolvers,
                                                 economic_authorizer=authorizer,
                                                 economic_processor=economic_processor,
+                                                openai_admission_runtime=openai_admission,
+                                                openai_responses_credential_resolver=OpenAIResponsesCredentialResolver(
+                                                    app.state.provider_credential_authority),
                                                 logger=app.state.logger)
 
     @app.middleware("http")

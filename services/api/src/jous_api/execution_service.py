@@ -35,7 +35,8 @@ class ExecutionService:
                  economic_processor=None, logger=None, route_selector=None,
                  admission=require_real_eligibility,
                  clock=lambda: datetime.now(timezone.utc), counter=count,
-                 admission_authority=None, monotonic=time.monotonic):
+                 admission_authority=None, monotonic=time.monotonic,
+                 openai_admission_runtime=None, openai_responses_credential_resolver=None):
         # Alternate collaborators are dependency-injected in offline tests only.
         # Product composition always uses these defaults and the denied HF adapter.
         self.monotonic = monotonic
@@ -52,6 +53,8 @@ class ExecutionService:
         self.credential_resolver = credential_resolver or RejectingCredentialResolver()
         self.economic_authorizer = economic_authorizer
         self.economic_processor = economic_processor
+        self.openai_admission_runtime = openai_admission_runtime
+        self.openai_responses_credential_resolver = openai_responses_credential_resolver
         self.logger = logger
         source = getattr(store, "server_route_candidates", None)
         if route_selector is not None:
@@ -98,6 +101,14 @@ class ExecutionService:
     async def _submit(self, principal, project_id, data, operation_end):
         self.remaining(operation_end)
         inserted = False
+        openai_admission = None
+        if self.openai_admission_runtime is not None:
+            try:
+                openai_admission = await self.openai_admission_runtime.admit_if_candidate(
+                    store=self.store, principal=principal, project_id=project_id, data=data)
+            except Exception:
+                # Count/preflight failures are fail-closed and never leak upstream detail.
+                raise HTTPException(503, 'Execution unavailable') from None
         try:
             async with self.store.unit(principal, project_id, execute=True) as unit:
                 old = await unit.existing(data.client_request_id)
@@ -109,10 +120,33 @@ class ExecutionService:
                     return SubmissionResult(dto(old, await unit.outcome(old), now=self.clock()),200)
                 package, context_hash, system, user = assemble(unit.project, data.prompt, data.task_context, actor_id=unit.actor, captured_at=self.clock(), request_id=data.client_request_id)
                 from jous_supply.registry import HF_ROUTE
-                admission_result = self.admission_authority.admit(system, user, context_hash, HF_ROUTE)
-                n = admission_result.bound_value
-                evidence = admission_result.legacy_evidence
-                manifest_hash = admission_result.tokenizer_manifest_sha256
+                if openai_admission is None:
+                    admission_result = self.admission_authority.admit(system, user, context_hash, HF_ROUTE)
+                    n = admission_result.bound_value
+                    evidence = admission_result.legacy_evidence
+                    manifest_hash = admission_result.tokenizer_manifest_sha256
+                    generic_admission = admission_result.generic_evidence
+                    admission_method = 'LOCAL_PROVISIONAL'
+                    template_branch = BRANCH
+                    output_allowance, safety_margin = 1024, 3277
+                    route_admission_binding = None
+                else:
+                    admission_result = openai_admission
+                    n = admission_result.context_admission.value
+                    evidence = admission_result.persistence_evidence
+                    manifest_hash = None
+                    generic_admission = admission_result.generic_evidence
+                    admission_method = 'OPENAI_RESPONSES_INPUT_COUNT_V1'
+                    template_branch = 'responses-system-user-text-v1'
+                    output_allowance, safety_margin = 1024, 0
+                    provenance = generic_admission['evidence_provenance']
+                    route_admission_binding = {
+                        'organization_id': str(unit.project.organization_id),
+                        'connection_id': provenance['connection_id'],
+                        'credential_version': provenance['credential_version'],
+                        'transmission_authorization_id': provenance['transmission_authorization_id'],
+                        'transmission_authorization_version': provenance['transmission_authorization_version'],
+                    }
                 selected = await self.route_selector.select(
                     unit,
                     data.logical_model_id,
@@ -123,6 +157,7 @@ class ExecutionService:
                     context_admission=admission_result.context_admission,
                     economic_quantity=admission_result.economic_quantity,
                     admission_evidence_sha256=admission_result.generic_evidence_sha256,
+                    openai_admission_binding=route_admission_binding,
                 )
                 if selected is None:
                     # No fabricated task/selected decision and no downstream
@@ -131,10 +166,17 @@ class ExecutionService:
                 route = selected.candidate.dispatch_route
                 self.admission(route)
                 digest = request_hash(data, selected_route_id=route.route_id)
-                parameters = {'schema_version':1,'route_id':route.route_id,'catalog_digest':catalog_digest(),
-                    'route_snapshot':asdict(route),'limits':{'context_capacity':32768,'output_allowance':1024,'safety_margin':3277},
-                    'execution':{'stream':False,'max_tokens':1024,'temperature':0.7,'enable_thinking':False},
-                    'admission_authority': admission_result.generic_evidence}
+                if route.route_id == 'openai.gpt-6-2-sol.customer-direct.v1':
+                    parameters = {'schema_version':1,'route_id':route.route_id,
+                        'catalog_digest':catalog_digest(route.route_id), 'route_snapshot':asdict(route),
+                        'limits':{'context_capacity':32768,'output_allowance':1024,'safety_margin':0},
+                        'execution':{'stream':False,'store':False,'max_output_tokens':1024},
+                        'admission_authority':generic_admission}
+                else:
+                    parameters = {'schema_version':1,'route_id':route.route_id,'catalog_digest':catalog_digest(),
+                        'route_snapshot':asdict(route),'limits':{'context_capacity':32768,'output_allowance':1024,'safety_margin':3277},
+                        'execution':{'stream':False,'max_tokens':1024,'temperature':0.7,'enable_thinking':False},
+                        'admission_authority': generic_admission}
                 bounded(parameters,8192); bounded(evidence,8192)
                 now = self.clock()
                 values = dict(id=uuid4(),organization_id=unit.project.organization_id, project_id=project_id,
@@ -143,8 +185,8 @@ class ExecutionService:
                     logical_model_id=route.logical_model_id,supplier_id=route.supplier_id,
                     supplier_native_model_id=route.supplier_native_model_id,underlying_provider=route.underlying_provider,
                     admission_version=route.admission_version,request_parameters=parameters,tokenizer_manifest_sha256=manifest_hash,
-                    template_branch=BRANCH,token_bound_method='LOCAL_PROVISIONAL',token_bound_evidence=evidence,
-                    input_token_upper_bound=n,output_allowance=1024,safety_margin=3277,dispatch_claim_id=uuid4(),
+                    template_branch=template_branch,token_bound_method=admission_method,token_bound_evidence=evidence,
+                    input_token_upper_bound=n,output_allowance=output_allowance,safety_margin=safety_margin,dispatch_claim_id=uuid4(),
                     dispatch_deadline_at=min(now+timedelta(seconds=39),operation_end.wall_end))
                 self.remaining(operation_end)
                 task, inserted = await unit.claim(values)
@@ -167,6 +209,8 @@ class ExecutionService:
             credential = None
             selected_adapter = None
             plan = None
+            openai_auth_request = None
+            openai_system = openai_user = None
             async with self.store.unit(principal,project_id,execute=True) as unit:
                 task = await unit.task(task_id)
                 if unit.actor != task.actor_user_id: raise HTTPException(403,'Task unavailable')
@@ -177,6 +221,53 @@ class ExecutionService:
                                        else await dispatch_context(task))
                 plan = plan_dispatch(task, decision, authority)
                 self.admission(plan.route)
+                if plan.route.route_id == 'openai.gpt-6-2-sol.customer-direct.v1':
+                    if decision is None or self.openai_responses_credential_resolver is None:
+                        raise DispatchAuthorityError("OpenAI execution authority is unavailable")
+                    from .task_context import validate_package
+                    from .openai_admission_runtime import verify_persisted_openai_admission
+                    from .economic_dispatch_authorization import CustomerDirectDispatchAuthorizationRequest
+                    from .provider_data_transmission import OPENAI_RESPONSES_EXECUTION, require_transmission_authorization
+                    from uuid import UUID
+                    context_digest, openai_system, openai_user = validate_package(task.context_package)
+                    request_spec, admission_digest, provenance = verify_persisted_openai_admission(
+                        task, system=openai_system, user=openai_user, context_sha256=context_digest)
+                    if (decision.get("selected_route_id") != plan.route.route_id
+                            or decision.get("selected_route_version") != 1
+                            or decision.get("pricing_version_id") is None
+                            or bytes.fromhex(task.request_parameters["admission_authority"]["evidence_sha256"]) != admission_digest):
+                        raise DispatchAuthorityError("OpenAI dispatch evidence mismatch")
+                    openai_connection, openai_grant = await unit.openai_connection_binding(
+                        task.organization_id,
+                        connection_id=UUID(provenance["connection_id"]),
+                        authorization_id=UUID(provenance["transmission_authorization_id"]))
+                    if openai_connection is None or openai_grant is None:
+                        raise DispatchAuthorityError("OpenAI connection authorization unavailable")
+                    if (openai_connection.credential_version != provenance["credential_version"]
+                            or openai_grant.authorization_version != provenance["transmission_authorization_version"]):
+                        raise DispatchAuthorityError("OpenAI credential binding changed")
+                    require_transmission_authorization(openai_grant,
+                        organization_id=task.organization_id, connection=openai_connection,
+                        purpose=OPENAI_RESPONSES_EXECUTION)
+                    expected_ref = f"customer-provider-connection:{openai_connection.id}:v{openai_connection.credential_version}"
+                    if plan.funding_authority is None or plan.funding_authority.get("credential_authority_ref") != expected_ref:
+                        raise DispatchAuthorityError("OpenAI funding binding unavailable")
+                    openai_auth_request = CustomerDirectDispatchAuthorizationRequest(
+                        task_id=task.id, organization_id=task.organization_id,
+                        project_id=task.project_id, actor_user_id=task.actor_user_id,
+                        dispatch_claim_id=task.dispatch_claim_id,
+                        funding_authority_id=decision["funding_authority_id"],
+                        funding_authority_version=decision["funding_authority_version"],
+                        funding_authority_digest=bytes(decision["funding_authority_digest"]),
+                        route_id=plan.route.route_id, route_version=1,
+                        provider_connection_id=openai_connection.id,
+                        credential_version=openai_connection.credential_version,
+                        transmission_authorization_id=openai_grant.id,
+                        transmission_authorization_version=openai_grant.authorization_version,
+                        pricing_version_id=decision["pricing_version_id"],
+                        request_sha256=request_spec.request_sha256,
+                        context_sha256=context_digest,
+                        admission_evidence_sha256=admission_digest)
                 if self.clock() >= task.dispatch_deadline_at: raise RouteUnavailable()
                 remaining = self.remaining(operation_end)
                 # Five seconds is reserved for authorized finalization and readback.
@@ -189,22 +280,26 @@ class ExecutionService:
                 if self.economic_authorizer is None or decision is None:
                     raise DispatchAuthorityError("Economic funding authorization is unavailable")
                 try:
-                    authorization = await self.economic_authorizer.authorize(
-                        DispatchAuthorizationRequest(
-                            task_id=task.id,
-                            organization_id=task.organization_id,
-                            project_id=task.project_id,
-                            actor_user_id=task.actor_user_id,
-                            dispatch_claim_id=task.dispatch_claim_id,
-                            funding_authority_id=decision["funding_authority_id"],
-                            funding_authority_version=decision["funding_authority_version"],
-                            funding_authority_digest=bytes(decision["funding_authority_digest"]),
-                            route_id=plan.route.route_id,
-                            route_version=decision["selected_route_version"],
-                            supplier_id=plan.route.supplier_id,
-                            underlying_provider=plan.route.underlying_provider,
+                    if plan.route.route_id == 'openai.gpt-6-2-sol.customer-direct.v1':
+                        authorization = await self.economic_authorizer.authorize_customer_direct(
+                            openai_auth_request)
+                    else:
+                        authorization = await self.economic_authorizer.authorize(
+                            DispatchAuthorizationRequest(
+                                task_id=task.id,
+                                organization_id=task.organization_id,
+                                project_id=task.project_id,
+                                actor_user_id=task.actor_user_id,
+                                dispatch_claim_id=task.dispatch_claim_id,
+                                funding_authority_id=decision["funding_authority_id"],
+                                funding_authority_version=decision["funding_authority_version"],
+                                funding_authority_digest=bytes(decision["funding_authority_digest"]),
+                                route_id=plan.route.route_id,
+                                route_version=decision["selected_route_version"],
+                                supplier_id=plan.route.supplier_id,
+                                underlying_provider=plan.route.underlying_provider,
+                            )
                         )
-                    )
                 except Exception:
                     # Processor transport failure is an authorization denial;
                     # it must never expose credentials or begin supplier I/O.
@@ -217,12 +312,69 @@ class ExecutionService:
                     authorization.supplier_id != plan.route.supplier_id or
                     authorization.underlying_provider != plan.route.underlying_provider):
                     raise DispatchAuthorityError("Economic funding authorization denied")
-                # Resolve only after the processor has authorized the exact
-                # persisted route and before any credential lookup or I/O.
                 selected_adapter = self.adapter_registry.resolve(plan.route)
-                credential = await self.credential_resolver.resolve(
-                    authorization.resolver_binding()
-                )
+                if plan.route.route_id == 'openai.gpt-6-2-sol.customer-direct.v1':
+                    from .openai_responses_credentials import OpenAIResponsesExecutionAuthorization
+                    from .provider_data_transmission import OPENAI_RESPONSES_EXECUTION, require_transmission_authorization
+                    from uuid import UUID
+                    # Reload the connection/grant after E1C, then repeat E1C immediately
+                    # before Jous Secret Manager access to close the rotation/revocation race.
+                    async with self.store.unit(principal,project_id,execute=True) as unit:
+                        fresh_connection, fresh_grant = await unit.openai_connection_binding(
+                            task.organization_id, connection_id=openai_auth_request.provider_connection_id,
+                            authorization_id=openai_auth_request.transmission_authorization_id)
+                        if (fresh_connection is None or fresh_grant is None
+                                or fresh_connection.credential_version != openai_auth_request.credential_version
+                                or fresh_grant.authorization_version != openai_auth_request.transmission_authorization_version):
+                            raise DispatchAuthorityError("OpenAI execution binding changed")
+                        require_transmission_authorization(fresh_grant,
+                            organization_id=task.organization_id, connection=fresh_connection,
+                            purpose=OPENAI_RESPONSES_EXECUTION)
+                    authorization = await self.economic_authorizer.authorize_customer_direct(openai_auth_request)
+                    if (not authorization.authorized
+                            or authorization.credential_authority_ref != plan.funding_authority.get("credential_authority_ref")):
+                        raise DispatchAuthorityError("Customer-direct execution authorization denied")
+                    issued = self.clock()
+                    expires = min(issued + timedelta(seconds=15), task.dispatch_deadline_at)
+                    secret_authorization = OpenAIResponsesExecutionAuthorization(
+                        organization_id=task.organization_id, task_id=task.id,
+                        dispatch_claim_id=task.dispatch_claim_id,
+                        connection_id=openai_auth_request.provider_connection_id,
+                        provider_id="openai", authorization_type="API_KEY",
+                        credential_version=openai_auth_request.credential_version,
+                        transmission_authorization_id=openai_auth_request.transmission_authorization_id,
+                        transmission_authorization_version=openai_auth_request.transmission_authorization_version,
+                        policy_version="jous.openai.data-transmission.v1",
+                        route_id=plan.route.route_id, route_version=1,
+                        model_id=plan.route.supplier_native_model_id,
+                        request_sha256=openai_auth_request.request_sha256,
+                        context_sha256=openai_auth_request.context_sha256,
+                        admission_evidence_sha256=openai_auth_request.admission_evidence_sha256,
+                        credential_authority_ref=authorization.credential_authority_ref,
+                        issued_at=issued, expires_at=expires)
+                    credential = await self.openai_responses_credential_resolver.resolve_for_openai_responses(
+                        secret_authorization, fresh_connection)
+                    # Re-read the connection and grant after credential resolution. A
+                    # revocation or rotation during that operation must still stop send.
+                    async with self.store.unit(principal,project_id,execute=True) as unit:
+                        send_connection, send_grant = await unit.openai_connection_binding(
+                            task.organization_id, connection_id=openai_auth_request.provider_connection_id,
+                            authorization_id=openai_auth_request.transmission_authorization_id)
+                        if (send_connection is None or send_grant is None
+                                or send_connection.credential_version != openai_auth_request.credential_version
+                                or send_grant.authorization_version != openai_auth_request.transmission_authorization_version):
+                            raise DispatchAuthorityError("OpenAI execution binding changed")
+                        require_transmission_authorization(send_grant,
+                            organization_id=task.organization_id, connection=send_connection,
+                            purpose=OPENAI_RESPONSES_EXECUTION)
+                    # Final processor authorization is the last check before the fixed HTTP call.
+                    final_authorization = await self.economic_authorizer.authorize_customer_direct(openai_auth_request)
+                    if (not final_authorization.authorized
+                            or final_authorization.credential_authority_ref != credential.credential_authority_ref
+                            or self.clock() >= task.dispatch_deadline_at):
+                        raise DispatchAuthorityError("Customer-direct execution authorization denied")
+                else:
+                    credential = await self.credential_resolver.resolve(authorization.resolver_binding())
                 require_credential_match(plan, credential)
             else:
                 # No adapter can dispatch without the frozen processor-backed
@@ -243,6 +395,9 @@ class ExecutionService:
         # decreasing monotonic allowance, never reconstructed from this timestamp.
         deadline = min(deadline, self.clock()+timedelta(seconds=supplier_timeout))
         dispatch_started = self.clock()
+        if plan.route.route_id == 'openai.gpt-6-2-sol.customer-direct.v1':
+            # Use the exact server-reassembled inputs whose digest was E1C-authorized.
+            system, user = openai_system, openai_user
         request = ExecutionRequest(system,user,deadline,
             route_id=plan.route.route_id, supplier_id=plan.route.supplier_id,
             supplier_native_model_id=plan.route.supplier_native_model_id,
@@ -289,3 +444,21 @@ class ExecutionService:
     async def page(self,principal,project_id,limit,after):
         async with self.store.unit(principal,project_id) as unit:
             return await unit.page(limit,after)
+
+    async def options(self, principal, project_id):
+        from jous_supply.registry import OPENAI_CUSTOMER_DIRECT_ROUTE, snapshot
+        async with self.store.unit(principal, project_id, execute=True) as unit:
+            candidate_query = getattr(unit, "openai_route_candidate", None)
+            candidate = (None if candidate_query is None else
+                         await candidate_query(unit.project.organization_id, self.clock()))
+            if candidate is not None:
+                route = snapshot(OPENAI_CUSTOMER_DIRECT_ROUTE.route_id)
+                return {'routes': [{k: route[k] for k in (
+                    'route_id', 'logical_model_id', 'supplier_id', 'supplier_native_model_id',
+                    'real_execution_eligible', 'ineligibility_reason')}],
+                    'execution_available': True}
+            route = snapshot()
+            return {'routes': [{k: route[k] for k in (
+                'route_id', 'logical_model_id', 'supplier_id', 'supplier_native_model_id',
+                'real_execution_eligible', 'ineligibility_reason')}],
+                'execution_available': False}

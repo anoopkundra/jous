@@ -93,6 +93,8 @@ def validate_claim(values):
     for key in ('id','organization_id','project_id','actor_user_id','client_request_id','dispatch_claim_id'):
         if type(values[key]) is not UUID: raise ValueError('Invalid binding')
     params = values['request_parameters']
+    if values.get('token_bound_method') == 'OPENAI_RESPONSES_INPUT_COUNT_V1':
+        return _validate_openai_claim(values, params, digest, system, user)
     if (type(values['tokenizer_manifest_sha256']) is not bytes or
             len(values['tokenizer_manifest_sha256']) != 32):
         raise ValueError('Invalid tokenizer manifest binding')
@@ -129,3 +131,88 @@ def validate_claim(values):
     if values['prompt'] != values['context_package']['snapshot']['prompt'] or hashlib.sha256(canonical(request)).digest()!=values['request_sha256']:
         raise ValueError('Invalid request binding')
     bounded(params,8192); bounded(evidence,8192)
+
+
+def _validate_openai_claim(values, params, context_digest, system, user):
+    """Validate persisted OpenAI count evidence without reusing Qwen fields."""
+    import hashlib
+    from .openai_route_qualification import OPENAI_ROUTE_QUALIFICATION
+    from .openai_input_count import OpenAIResponsesTextRequest, _compatibility
+    from jous_supply.registry import OPENAI_CUSTOMER_DIRECT_ROUTE, catalog_digest
+
+    route = OPENAI_ROUTE_QUALIFICATION
+    if (values.get('tokenizer_manifest_sha256') is not None
+            or values.get('logical_model_id') != route.logical_capability
+            or values.get('supplier_id') != 'openai'
+            or values.get('supplier_native_model_id') != route.provider_model_id
+            or values.get('underlying_provider') != 'openai'
+            or values.get('admission_version') != route.admission_version
+            or values.get('template_branch') != route.request_format_id
+            or values.get('safety_margin') != 0
+            or values.get('output_allowance') != route.output_allowance):
+        raise ValueError('Invalid OpenAI admission binding')
+    request = OpenAIResponsesTextRequest(route.provider_model_id, system, user,
+                                         route.output_allowance, route.request_format_id)
+    generic = params.get('admission_authority')
+    evidence = values.get('token_bound_evidence')
+    if (type(generic) is not dict or type(evidence) is not dict
+            or generic.get('authority_id') != 'openai_responses_input_count'
+            or generic.get('authority_type') != 'PROVIDER_COUNT'
+            or generic.get('authority_version') != 1
+            or generic.get('context_sha256') != context_digest.hex()
+            or generic.get('compatibility') != _compatibility(route.input_count_route())):
+        raise ValueError('Invalid OpenAI admission authority')
+    unsigned = dict(generic)
+    claimed_digest = unsigned.pop('evidence_sha256', None)
+    if (not isinstance(claimed_digest, str) or len(claimed_digest) != 64
+            or hashlib.sha256(canonical(unsigned)).hexdigest() != claimed_digest):
+        raise ValueError('Invalid OpenAI admission digest')
+    count = generic.get('context_bound', {}).get('value') if type(generic.get('context_bound')) is dict else None
+    provenance = generic.get('evidence_provenance')
+    if (type(count) is not int or not 0 <= count <= route.maximum_input_count
+            or generic.get('context_bound', {}).get('unit') != 'input_tokens'
+            or generic.get('context_bound', {}).get('context_capacity') != route.context_capacity
+            or generic.get('context_bound', {}).get('output_allowance') != route.output_allowance
+            or not isinstance(provenance, dict)
+            or provenance.get('operation') != 'OPENAI_INPUT_COUNT'
+            or provenance.get('verification_status') != 'VERIFIED'
+            or provenance.get('request_sha256') != request.request_sha256.hex()
+            or provenance.get('provider_count') != count):
+        raise ValueError('Invalid OpenAI request/context admission evidence')
+    if (evidence.get('operation') != 'OPENAI_INPUT_COUNT'
+            or evidence.get('provider_id') != 'openai'
+            or evidence.get('authorization_type') != 'API_KEY'
+            or evidence.get('provider_model_id') != route.provider_model_id
+            or evidence.get('model_id') != route.provider_model_id
+            or evidence.get('route_id') != route.route_id
+            or evidence.get('route_version') != route.route_version
+            or evidence.get('request_format_id') != route.request_format_id
+            or evidence.get('request_sha256') != request.request_sha256.hex()
+            or evidence.get('context_sha256') != context_digest.hex()
+            or evidence.get('provider_count') != count
+            or evidence.get('verification_status') != 'VERIFIED'):
+        raise ValueError('Invalid OpenAI persisted count evidence')
+    expected_params = {
+        'schema_version': 1, 'route_id': route.route_id,
+        'catalog_digest': catalog_digest(OPENAI_CUSTOMER_DIRECT_ROUTE.route_id),
+        'route_snapshot': vars(OPENAI_CUSTOMER_DIRECT_ROUTE),
+        'limits': {'context_capacity': route.context_capacity,
+                   'output_allowance': route.output_allowance, 'safety_margin': 0},
+        'execution': {'stream': False, 'store': False,
+                      'max_output_tokens': route.output_allowance},
+        'admission_authority': generic,
+    }
+    if canonical(params) != canonical(expected_params):
+        raise ValueError('Invalid OpenAI task parameters')
+    if (values.get('input_token_upper_bound') != count
+            or values.get('request_sha256') is None or len(values['request_sha256']) != 32
+            or values.get('context_sha256') != context_digest
+            or values.get('prompt') != values['context_package']['snapshot']['prompt']):
+        raise ValueError('Invalid OpenAI task binding')
+    task_request = {'schema_version': 'jous.task.request.v1', 'prompt': values['prompt'],
+        'task_context': values['context_package']['snapshot']['task_context'],
+        'logical_model_id': values['logical_model_id'], 'route_id': params['route_id']}
+    if hashlib.sha256(canonical(task_request)).digest() != values['request_sha256']:
+        raise ValueError('Invalid task idempotency digest')
+    bounded(params, 8192)
+    bounded(evidence, 8192)

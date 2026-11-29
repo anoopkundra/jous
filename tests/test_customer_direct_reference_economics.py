@@ -108,8 +108,8 @@ class OpenAICustomerDirectQualificationTests(unittest.TestCase):
         self.assertEqual(route.route_id, "openai.gpt-6-2-sol.customer-direct.v1")
         self.assertEqual((route.context_capacity, route.output_allowance, route.maximum_input_count),
                          (32768, 1024, 31744))
-        route.assert_non_dispatchable()
-        self.assertFalse(route.dispatchable)
+        route.assert_runtime_gated()
+        self.assertTrue(route.dispatchable)
 
     def test_only_exact_active_effective_published_pricing_qualifies(self):
         self.assertTrue(openai_reference_pricing_is_qualified(self.pricing, at=NOW))
@@ -162,7 +162,7 @@ class OpenAICustomerDirectQualificationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.qualify(connections=[SimpleNamespace(**{**vars(self.connection), "credential_version": 4})])
 
-    def test_route_candidate_has_exact_published_reference_pricing_and_no_dispatch_registration(self):
+    def test_route_candidate_has_exact_published_reference_pricing_and_exact_dispatch_registration(self):
         route = OPENAI_ROUTE_QUALIFICATION.route_version_contract()
         model = LogicalModelVersion(
             logical_model_id="jous.text.general.v1", version=1, display_name="Jous text",
@@ -177,14 +177,19 @@ class OpenAICustomerDirectQualificationTests(unittest.TestCase):
         # Cached usage is unknown before execution, so the upper-bound estimate
         # uses the ordinary input price without claiming a cached discount.
         self.assertEqual(result.estimated_cost, Decimal("0.073728"))
-        from jous_supply.contracts import RouteUnavailable
-        from jous_supply.registry import resolve
-        from jous_api.supplier_dispatch import DispatchAuthorityError, SupplierAdapterRegistry
-        with self.assertRaises(RouteUnavailable):
-            resolve("jous.text.general.v1", OPENAI_ROUTE_QUALIFICATION.route_id)
-        with self.assertRaises(DispatchAuthorityError):
-            SupplierAdapterRegistry().resolve(route)
-        self.assertFalse(OPENAI_ROUTE_QUALIFICATION.dispatchable)
+        from jous_supply.registry import resolve, OPENAI_CUSTOMER_DIRECT_ROUTE, require_real_eligibility
+        from jous_api.supplier_dispatch import AdapterRegistration, SupplierAdapterRegistry
+        self.assertEqual(resolve("jous.text.general.v1", OPENAI_ROUTE_QUALIFICATION.route_id),
+                         OPENAI_CUSTOMER_DIRECT_ROUTE)
+        from jous_supply.openai_responses import OpenAIResponsesAdapter
+        adapter = OpenAIResponsesAdapter(transport=object())
+        registry = SupplierAdapterRegistry((AdapterRegistration(
+            OPENAI_CUSTOMER_DIRECT_ROUTE.route_id,
+            OPENAI_CUSTOMER_DIRECT_ROUTE.supplier_id,
+            OPENAI_CUSTOMER_DIRECT_ROUTE.underlying_provider, adapter),))
+        self.assertIs(registry.resolve(OPENAI_CUSTOMER_DIRECT_ROUTE), adapter)
+        require_real_eligibility(OPENAI_CUSTOMER_DIRECT_ROUTE)
+        self.assertTrue(OPENAI_ROUTE_QUALIFICATION.dispatchable)
 
 
 class CustomerDirectE1CAndMigrationTests(unittest.TestCase):
@@ -199,15 +204,16 @@ class CustomerDirectE1CAndMigrationTests(unittest.TestCase):
             "c.organization_id=t.organization_id", "c.provider_id='openai'",
             "c.authorization_type='API_KEY'", "c.status='ACTIVE'",
             "c.credential_version=:credential_version", "x.allow_input_count",
+            "x.allow_responses_execution",
             "x.revoked_at IS NULL", "d.selected_route_id='openai.gpt-6-2-sol.customer-direct.v1'",
             "d.logical_model_id='jous.text.general.v1'", "p.cached_input_price_per_1m=0.100000000000",
-            "t.request_sha256=:request_sha256", "t.context_sha256=:context_sha256",
+            "t.token_bound_evidence->>'request_sha256'=encode(:request_sha256,'hex')",
+            "t.context_sha256=:context_sha256",
             "t.dispatch_deadline_at > pg_catalog.statement_timestamp()",
         ):
             self.assertIn(required, direct_sql)
-        self.assertNotIn("allow_responses_execution", direct_sql)
-        self.assertNotIn("SELECT a.credential_authority_ref", direct_sql)
-        denied = DispatchAuthorization(True, "customer_direct_authorized", None,
+        self.assertNotIn("t.request_sha256=:request_sha256", direct_sql)
+        denied = DispatchAuthorization(False, "customer_direct_denied", None,
                                        "openai.gpt-6-2-sol.customer-direct.v1", 1,
                                        "openai", "openai")
         with self.assertRaises(ValueError):

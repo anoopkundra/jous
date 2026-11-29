@@ -19,7 +19,8 @@ from jous_supply.hugging_face import HuggingFaceAdapter
 from jous_supply.openrouter import OpenRouterAdapter, OPENROUTER_OFFLINE_ROUTE
 from jous_supply.vercel_gateway import VercelGatewayAdapter, VERCEL_GATEWAY_OFFLINE_ROUTE
 from jous_supply.deepinfra import DeepInfraAdapter, DEEPINFRA_DIRECT_OFFLINE_ROUTE
-from jous_supply.registry import HF_ROUTE
+from jous_supply.registry import HF_ROUTE, OPENAI_CUSTOMER_DIRECT_ROUTE
+from jous_supply.openai_responses import OpenAIResponsesAdapter
 
 
 class TaskApiTests(unittest.IsolatedAsyncioTestCase):
@@ -35,6 +36,13 @@ class TaskApiTests(unittest.IsolatedAsyncioTestCase):
             yield None
         self.service=SimpleNamespace(store=SimpleNamespace(unit=unit),submit=AsyncMock(return_value=SubmissionResult({'id':str(uuid4())},201)),
             page=AsyncMock(return_value={'tasks':[],'next_cursor':None}),read=AsyncMock(return_value={'id':str(uuid4())}))
+        async def options(principal, project_id):
+            async with unit(principal, project_id, execute=True):
+                route = __import__('jous_supply.registry', fromlist=['snapshot']).snapshot()
+                return {'routes':[{key:route[key] for key in ('route_id','logical_model_id','supplier_id',
+                    'supplier_native_model_id','real_execution_eligible','ineligibility_reason')}],
+                    'execution_available':False}
+        self.service.options=options
         self.app.state.task_execution=self.service
         self.body={'prompt':'Task','logical_model_id':'jous.text.general.v1','route_id':'hf-qwen3-32b-deepinfra-v1','client_request_id':str(uuid4())}
     async def test_product_composition_registers_pinned_hf_but_keeps_admission_closed(self):
@@ -57,6 +65,7 @@ class TaskApiTests(unittest.IsolatedAsyncioTestCase):
             (DEEPINFRA_DIRECT_OFFLINE_ROUTE.supplier_id, DEEPINFRA_DIRECT_OFFLINE_ROUTE.underlying_provider)],
             DeepInfraCredentialResolver)
         self.assertIsInstance(service.adapter_registry.resolve(DEEPINFRA_DIRECT_OFFLINE_ROUTE), DeepInfraAdapter)
+        self.assertIsInstance(service.adapter_registry.resolve(OPENAI_CUSTOMER_DIRECT_ROUTE), OpenAIResponsesAdapter)
         self.assertFalse(HF_ROUTE.real_execution_eligible)
         self.assertFalse(OPENROUTER_OFFLINE_ROUTE.real_execution_eligible)
         self.assertFalse(VERCEL_GATEWAY_OFFLINE_ROUTE.real_execution_eligible)
@@ -142,7 +151,8 @@ class TaskApiTests(unittest.IsolatedAsyncioTestCase):
         from jous_api.task_service import SQLTaskStore
         from jous_api.execution_service import ExecutionService
         from jous_api.identity import RequestIdentity
-        session=SimpleNamespace(scalar=AsyncMock(return_value='owner'))
+        session=SimpleNamespace(scalar=AsyncMock(return_value='owner'),
+            scalars=AsyncMock(return_value=SimpleNamespace(all=lambda: [])))
         @asynccontextmanager
         async def transaction():yield session
         access=SimpleNamespace(resolve=AsyncMock(return_value=RequestIdentity(uuid4())),session=session)

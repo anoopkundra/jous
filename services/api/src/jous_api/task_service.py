@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from .access import AccessService
 from .task_permissions import authorize_project
 from .task_models import Task, Execution
+from .models import ProviderConnection, ProviderDataTransmissionAuthorization
 from .task_context import canonical, bounded, validate_claim
 from .usage_events import normalize_execution, persist_usage_event
 from sqlalchemy import text
@@ -83,6 +84,54 @@ class SQLUnit:
     async def outcome(self, task):
         return await self.session.scalar(select(Execution).where(Execution.task_id == task.id,
             Execution.organization_id == self.project.organization_id, Execution.project_id == self.project.id))
+
+    async def openai_connection_binding(self, organization_id, *, connection_id=None,
+                                        authorization_id=None):
+        """Return one active org connection and its unrevoked dual-purpose grant."""
+        from .provider_data_transmission import OPENAI_INPUT_COUNT, OPENAI_RESPONSES_EXECUTION
+        query = select(ProviderConnection).where(
+            ProviderConnection.organization_id == organization_id,
+            ProviderConnection.provider_id == "openai",
+            ProviderConnection.authorization_type == "API_KEY",
+            ProviderConnection.status == "ACTIVE")
+        if connection_id is not None:
+            query = query.where(ProviderConnection.id == connection_id)
+        connections = (await self.session.scalars(query.order_by(ProviderConnection.id).limit(2))).all()
+        if len(connections) != 1:
+            return None, None
+        connection = connections[0]
+        grant_query = select(ProviderDataTransmissionAuthorization).where(
+            ProviderDataTransmissionAuthorization.organization_id == organization_id,
+            ProviderDataTransmissionAuthorization.connection_id == connection.id,
+            ProviderDataTransmissionAuthorization.revoked_at.is_(None))
+        if authorization_id is not None:
+            grant_query = grant_query.where(ProviderDataTransmissionAuthorization.id == authorization_id)
+        grants = (await self.session.scalars(grant_query.order_by(
+            ProviderDataTransmissionAuthorization.authorization_version.desc()).limit(2))).all()
+        if (len(grants) != 1 or not {OPENAI_INPUT_COUNT, OPENAI_RESPONSES_EXECUTION} <= grants[0].purposes):
+            return None, None
+        return connection, grants[0]
+
+    async def openai_route_candidate(self, organization_id, at):
+        """Return only the exact qualified route's bound safe candidate inputs."""
+        from .openai_route_qualification import OPENAI_ROUTE_QUALIFICATION, openai_reference_pricing_is_qualified
+        from .server_route_selection import _pricing
+        connection, grant = await self.openai_connection_binding(organization_id)
+        if connection is None:
+            return None
+        route = OPENAI_ROUTE_QUALIFICATION
+        price_row, funding_rows = await self.route_economic_inputs(
+            route.route_id, route.route_version, organization_id, at)
+        price = _pricing(price_row)
+        if (not openai_reference_pricing_is_qualified(price, at=at)
+                or len(funding_rows) != 1
+                or funding_rows[0].get("scope") != "ORGANIZATION"
+                or funding_rows[0].get("organization_id") != organization_id
+                or funding_rows[0].get("supplier_id") != "openai"
+                or funding_rows[0].get("credential_authority_ref") !=
+                   f"customer-provider-connection:{connection.id}:v{connection.credential_version}"):
+            return None
+        return connection, grant, price_row, funding_rows[0]
 
     async def route_economic_inputs(self, route_id, route_version, organization_id, at):
         """Read reviewed price and opaque route funding bindings only.

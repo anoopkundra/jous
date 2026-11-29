@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass, field
+from datetime import timezone
 from typing import Protocol
 from uuid import UUID
 
@@ -44,6 +45,12 @@ class UnconfiguredCredentialAuthority:
         raise CredentialAuthorityUnavailable("Credential authority unavailable")
 
     async def revoke(self, secret_handle: UUID, credential_version: int) -> None:
+        raise CredentialAuthorityUnavailable("Credential authority unavailable")
+
+    async def resolve_openai_responses_version(self, authorization, secret_handle, *, now):
+        raise CredentialAuthorityUnavailable("Credential authority unavailable")
+
+    async def resolve_openai_input_count_version(self, authorization, secret_handle, *, now):
         raise CredentialAuthorityUnavailable("Credential authority unavailable")
 
 
@@ -121,6 +128,48 @@ class GoogleSecretManagerAuthority:
 
     async def revoke(self, secret_handle: UUID, credential_version: int) -> None:
         await self._disable(secret_handle, credential_version)
+
+    async def resolve_openai_responses_version(self, authorization, secret_handle: UUID, *, now):
+        """Resolve only the exact version for a short-lived Responses capability."""
+        from .openai_responses_credentials import OpenAIResponsesExecutionAuthorization
+        if (not isinstance(authorization, OpenAIResponsesExecutionAuthorization)
+                or not authorization.active(now) or not isinstance(secret_handle, UUID)
+                or authorization.operation != "OPENAI_RESPONSES_EXECUTION"):
+            raise CredentialAuthorityUnavailable("Credential authority unavailable")
+        try:
+            response = await asyncio.to_thread(self._client.access_secret_version, request={
+                "name": f"{self._secret_name(secret_handle)}/versions/{authorization.credential_version}",
+            })
+            data = response.payload.data
+            if not isinstance(data, bytes):
+                raise ValueError()
+            value = data.decode("utf-8")
+            if not value or len(value) > 4096:
+                raise ValueError()
+            return value
+        except Exception:
+            raise CredentialAuthorityUnavailable("Credential authority unavailable") from None
+
+    async def resolve_openai_input_count_version(self, authorization, secret_handle: UUID, *, now):
+        from .openai_input_count import OpenAIInputCountPreflight, OPENAI_COUNT_OPERATION
+        if (not isinstance(authorization, OpenAIInputCountPreflight)
+                or authorization.operation != OPENAI_COUNT_OPERATION
+                or now.tzinfo is None or now.astimezone(timezone.utc) >= authorization.expires_at
+                or not isinstance(secret_handle, UUID)):
+            raise CredentialAuthorityUnavailable("Credential authority unavailable")
+        try:
+            response = await asyncio.to_thread(self._client.access_secret_version, request={
+                "name": f"{self._secret_name(secret_handle)}/versions/{authorization.credential_version}",
+            })
+            data = response.payload.data
+            if not isinstance(data, bytes):
+                raise ValueError()
+            value = data.decode("utf-8")
+            if not value or len(value) > 4096:
+                raise ValueError()
+            return value
+        except Exception:
+            raise CredentialAuthorityUnavailable("Credential authority unavailable") from None
 
     async def _disable(self, secret_handle: UUID, credential_version: int) -> None:
         if (not isinstance(secret_handle, UUID) or isinstance(credential_version, bool)

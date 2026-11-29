@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
-from jous_supply.registry import HF_ROUTE, admission_compatibility_id
+from jous_supply.registry import (HF_ROUTE, OPENAI_CUSTOMER_DIRECT_ROUTE,
+                                  admission_compatibility_id)
 
 from .route_economics import (
     LogicalModelVersion,
@@ -28,6 +29,7 @@ class RouteCandidate:
     route: RouteVersion
     pricing: PricingVersion | None
     funding_binding: Mapping[str, Any] | None
+    provider_binding: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -113,6 +115,26 @@ class ServerRouteSelector:
     async def _database_candidates(self, unit, logical_model_id, organization_id, at):
         if logical_model_id != HF_ROUTE.logical_model_id:
             return ()
+        openai_source = getattr(unit, "openai_route_candidate", None)
+        if openai_source is not None:
+            openai = await openai_source(organization_id, at)
+            if openai is not None:
+                connection, grant, price_row, funding = openai
+                from .openai_route_qualification import OPENAI_ROUTE_QUALIFICATION
+                route = OPENAI_ROUTE_QUALIFICATION.route_version_contract()
+                return (RouteCandidate(
+                    dispatch_route=OPENAI_CUSTOMER_DIRECT_ROUTE,
+                    route=route,
+                    pricing=_pricing(price_row),
+                    funding_binding=funding,
+                    provider_binding={
+                        "organization_id": str(connection.organization_id),
+                        "connection_id": str(connection.id),
+                        "credential_version": connection.credential_version,
+                        "transmission_authorization_id": str(grant.id),
+                        "transmission_authorization_version": grant.authorization_version,
+                    },
+                ),)
         pricing_row, funding_rows = await unit.route_economic_inputs(
             HF_ROUTE.route_id, 1, organization_id, at
         )
@@ -140,6 +162,7 @@ class ServerRouteSelector:
         context_admission=_LEGACY_CONTEXT_ADMISSION,
         economic_quantity=_LEGACY_ECONOMIC_QUANTITY,
         admission_evidence_sha256: bytes | None = None,
+        openai_admission_binding: Mapping[str, Any] | None = None,
     ) -> RouteSelection | None:
         candidates: Sequence[RouteCandidate] = await self._candidate_source(
             unit, logical_model_id, organization_id, decision_time
@@ -168,6 +191,13 @@ class ServerRouteSelector:
         # route also needs exactly one server-known Jous funding binding.
         if selected.funding_binding is None:
             return None
+        if selected.dispatch_route.route_id == OPENAI_CUSTOMER_DIRECT_ROUTE.route_id:
+            provenance = openai_admission_binding or {}
+            bound = selected.provider_binding or {}
+            if any(provenance.get(key) != bound.get(key) for key in (
+                    "organization_id", "connection_id", "credential_version",
+                    "transmission_authorization_id", "transmission_authorization_version")):
+                return None
         return RouteSelection(selected, decision)
 
 

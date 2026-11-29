@@ -3,7 +3,6 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, field_validator
-from jous_supply.registry import snapshot
 from .dependencies import get_verified_principal
 from .execution_settings import BODY_BYTES
 
@@ -42,10 +41,7 @@ def no_query(request):
 @router.get('/options')
 async def options(project_id: UUID, request: Request, principal=Depends(get_verified_principal), service=Depends(coordinator)):
     no_query(request)
-    async with service.store.unit(principal,project_id,execute=True):
-        route = snapshot()
-        return {'routes':[{k:route[k] for k in ('route_id','logical_model_id','supplier_id','supplier_native_model_id','real_execution_eligible','ineligibility_reason')}],
-                'execution_available':False}
+    return await service.options(principal, project_id)
 
 
 @router.post('')

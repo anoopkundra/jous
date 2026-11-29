@@ -121,7 +121,7 @@ WHERE t.id=:task_id AND t.organization_id=:organization_id
 
 # This is a separate CUSTOMER_DIRECT branch. The JOUS/JOUS_BORNE statement
 # above remains the unchanged authority for Jous-funded dispatch.
-_AUTHORIZE_CUSTOMER_DIRECT_SQL = text("""SELECT TRUE
+_AUTHORIZE_CUSTOMER_DIRECT_SQL = text("""SELECT a.credential_authority_ref
 FROM public.tasks t
 JOIN public.route_decisions d
   ON d.task_id=t.id AND d.organization_id=t.organization_id
@@ -161,7 +161,7 @@ WHERE t.id=:task_id AND t.organization_id=:organization_id
   AND c.provider_id='openai' AND c.authorization_type='API_KEY'
   AND c.status='ACTIVE' AND c.credential_version=:credential_version
   AND x.provider_id='openai' AND x.authorization_version=:transmission_authorization_version
-  AND x.allow_input_count AND x.revoked_at IS NULL
+  AND x.allow_input_count AND x.allow_responses_execution AND x.revoked_at IS NULL
   AND x.policy_version='jous.openai.data-transmission.v1'
   AND d.pricing_version_id=:pricing_version_id
   AND p.pricing_status='approved' AND p.source_type='provider_published'
@@ -185,7 +185,7 @@ WHERE t.id=:task_id AND t.organization_id=:organization_id
   AND t.token_bound_evidence->>'logical_capability'='jous.text.general.v1'
   AND t.token_bound_evidence->>'request_sha256'=encode(:request_sha256,'hex')
   AND t.token_bound_evidence->>'context_sha256'=encode(:context_sha256,'hex')
-  AND t.request_sha256=:request_sha256 AND t.context_sha256=:context_sha256
+  AND t.context_sha256=:context_sha256
   AND t.token_bound_evidence->>'provider_count' ~ '^(0|[1-9][0-9]{0,4})$'
   AND (t.token_bound_evidence->>'provider_count')::integer<=31744
   AND t.request_parameters::jsonb->'admission_authority'->>'context_sha256'=encode(:context_sha256,'hex')
@@ -322,13 +322,12 @@ class EconomicDispatchAuthorizer:
                     await connection.execute(text(
                         "SELECT pg_catalog.set_config('jous.organization_id', :organization_id, true)"),
                         {"organization_id": str(request.organization_id)})
-                    allowed = await connection.scalar(_AUTHORIZE_CUSTOMER_DIRECT_SQL, params)
-                    if allowed is not True:
+                    reference = await connection.scalar(_AUTHORIZE_CUSTOMER_DIRECT_SQL, params)
+                    if (not isinstance(reference, str) or not reference.strip()
+                            or len(reference.encode("utf-8")) > 255):
                         return DispatchAuthorization(False, "authority_denied")
-                    # Deliberately no credential authority reference: this branch
-                    # authorizes economics only and cannot resolve a secret.
                     return DispatchAuthorization(True, "customer_direct_authorized",
-                        None, request.route_id, request.route_version, "openai", "openai")
+                        reference, request.route_id, request.route_version, "openai", "openai")
         except Exception:
             return DispatchAuthorization(False, "processor_unavailable")
 

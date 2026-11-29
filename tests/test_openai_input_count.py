@@ -287,7 +287,7 @@ class OpenAIInputCountTests(unittest.IsolatedAsyncioTestCase):
         require_transmission_authorization(both, organization_id=self.organization_id,
             connection=self.connection, purpose="OPENAI_RESPONSES_EXECUTION")
 
-    def test_production_route_is_qualified_but_permanently_non_dispatchable_here(self):
+    def test_exact_route_is_executable_only_through_runtime_authorities(self):
         route = OPENAI_ROUTE_QUALIFICATION
         self.assertEqual(route.logical_capability, "jous.text.general.v1")
         self.assertEqual(route.logical_model_id, "jous.text.general.v1")
@@ -296,14 +296,12 @@ class OpenAIInputCountTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(route.output_allowance, 1024)
         self.assertEqual(route.maximum_input_count, 31744)
         self.assertEqual(route.economic_mode, "CUSTOMER_DIRECT")
-        self.assertFalse(route.production_executable)
-        self.assertFalse(route.real_execution_eligible)
-        self.assertFalse(route.dispatchable)
-        route.assert_non_dispatchable()
-        from jous_supply.contracts import RouteUnavailable
+        self.assertTrue(route.production_executable)
+        self.assertTrue(route.real_execution_eligible)
+        self.assertTrue(route.dispatchable)
+        route.assert_runtime_gated()
         from jous_supply.registry import resolve
-        with self.assertRaises(RouteUnavailable):
-            resolve(route.logical_model_id, route.route_id)
+        self.assertEqual(resolve(route.logical_model_id, route.route_id).route_id, route.route_id)
         self.assertEqual(OPENAI_ROUTE_QUALIFICATION.input_count_route().logical_model_id,
                          "jous.text.general.v1")
         binding = CustomerDirectQualificationBinding(

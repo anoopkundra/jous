@@ -1,8 +1,7 @@
-"""Purpose-bound OpenAI input counting for offline admission authority work.
+"""Purpose-bound OpenAI input counting and admission evidence contracts.
 
-This module does not register or admit an executable OpenAI route. It keeps
-counting, preflight authorization, and secret resolution as separate internal
-contracts; no HTTP endpoint or inference transport is provided here.
+Input counting is a distinct preflight operation. Responses execution uses a
+separate adapter and separate transmission/credential authorization.
 """
 from __future__ import annotations
 
@@ -416,6 +415,11 @@ class OpenAIInputCountAdmissionAuthority:
             raise RuntimeError("OpenAI input count unavailable") from None
         try:
             current = self._clock()
+            revalidate = getattr(self._resolver, "revalidate_openai_input_count", None)
+            if revalidate is not None:
+                connection, transmission_authorization = await revalidate(
+                    authorization, connection=connection,
+                    transmission_authorization=transmission_authorization, now=current)
             self._preflight.verify(authorization, organization_id=organization_id,
                                    connection=connection, request=request,
                                    transmission_authorization=transmission_authorization, route=route,
