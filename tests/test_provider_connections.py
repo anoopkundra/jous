@@ -335,6 +335,8 @@ class ProviderConnectionMigrationTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         source = (root / "services/api/migrations/versions/0012_provider_connections.py").read_text()
         validator = (root / "services/api/src/jous_api/provider_connection_validation.py").read_text()
+        self.assertIn('REVISION = "0017_processor_cached_input_acl"', validator)
+        self.assertIn("if revisions != [REVISION]", validator)
         self.assertIn("down_revision = \"0011_pre_dispatch_auth\"", source)
         self.assertIn("CREATE TABLE public.provider_connections", source)
         self.assertIn("CREATE TABLE public.provider_connection_events", source)

@@ -11,6 +11,7 @@ REVISION = "0008_usage_event_acl_hardening"
 ECONOMIC_PROCESSOR_USAGE_COLUMNS = frozenset({
     "usage_event_id", "organization_id", "project_id", "actor_user_id", "task_id",
     "dispatch_claim_id", "execution_id", "supplier_id", "input_tokens", "output_tokens",
+    "cached_input_tokens",
     "route_decision_id", "usage_status", "evidence_sha256", "observed_at",
 })
 TABLE_SQL = """SELECT pg_catalog.pg_get_userbyid(c.relowner)::text,c.relkind::text,

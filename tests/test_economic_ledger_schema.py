@@ -16,6 +16,7 @@ from test_schema_foundation import INI
 
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATION_PATH = ROOT / "services/api/migrations/versions/0009_economic_ledger_core.py"
+NEXT_MIGRATION_PATH = ROOT / "services/api/migrations/versions/0017_economic_processor_cached_input_acl.py"
 
 
 class EconomicLedgerSchemaTests(unittest.TestCase):
@@ -25,10 +26,13 @@ class EconomicLedgerSchemaTests(unittest.TestCase):
         cls.migration = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.migration)
         cls.sql = "\n".join(cls.migration.UPGRADE_SQL)
+        next_spec = importlib.util.spec_from_file_location("processor_cached_input_acl_migration", NEXT_MIGRATION_PATH)
+        cls.next_migration = importlib.util.module_from_spec(next_spec)
+        next_spec.loader.exec_module(cls.next_migration)
 
     def test_migration_is_single_linear_forward_successor(self):
         scripts = ScriptDirectory.from_config(Config(str(INI)))
-        self.assertEqual(scripts.get_heads(), ["0016_customer_direct_pricing"])
+        self.assertEqual(scripts.get_heads(), ["0017_processor_cached_input_acl"])
         self.assertEqual((self.migration.revision, self.migration.down_revision),
                          ("0009_economic_ledger_core", "0008_usage_event_acl_hardening"))
         self.assertEqual(len(scripts.get_revisions("heads")), 1)
@@ -126,13 +130,39 @@ class EconomicLedgerSchemaTests(unittest.TestCase):
     def test_processor_usage_event_select_allowlist_is_exactly_cost_inputs_plus_source(self):
         expected = {"usage_event_id", "organization_id", "project_id", "actor_user_id", "task_id",
             "dispatch_claim_id", "execution_id", "supplier_id", "input_tokens", "output_tokens", "route_decision_id",
-            "usage_status", "evidence_sha256", "observed_at"}
+            "usage_status", "evidence_sha256", "observed_at", "cached_input_tokens"}
         self.assertEqual(ECONOMIC_PROCESSOR_USAGE_COLUMNS, expected)
         grant = next(s for s in self.migration.UPGRADE_SQL
                      if s.startswith("GRANT SELECT (") and "ON public.usage_events TO jous_economic_processor" in s)
         granted = grant.split("GRANT SELECT (", 1)[1].split(") ON", 1)[0].split(",")
-        self.assertEqual(set(granted), expected)
+        self.assertEqual(set(granted), expected - {"cached_input_tokens"})
         self.assertNotIn("GRANT SELECT ON public.usage_events TO jous_economic_processor", self.sql)
+
+    def test_0017_adds_and_downgrades_only_cached_input_select(self):
+        migration = self.next_migration
+        self.assertEqual((migration.revision, migration.down_revision),
+                         ("0017_processor_cached_input_acl", "0016_customer_direct_pricing"))
+        grants = [s for s in migration.UPGRADE_SQL
+                  if s.startswith("GRANT ") and "public.usage_events" in s]
+        revokes = [s for s in migration.DOWNGRADE_SQL
+                   if s.startswith("REVOKE ") and "public.usage_events" in s]
+        self.assertEqual(grants, [
+            "GRANT SELECT (cached_input_tokens) ON public.usage_events TO jous_economic_processor"])
+        self.assertEqual(revokes, [
+            "REVOKE SELECT (cached_input_tokens) ON public.usage_events FROM jous_economic_processor"])
+        for statement in (*migration.UPGRADE_SQL, *migration.DOWNGRADE_SQL):
+            self.assertNotIn("GRANT SELECT ON public.usage_events", statement)
+            if statement.startswith(("GRANT ", "REVOKE ")):
+                self.assertNotRegex(statement, r"(?i)^(?:GRANT|REVOKE)\s+(?:INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER)\b")
+        sql = "\n".join((*migration.UPGRADE_SQL, *migration.DOWNGRADE_SQL)).upper()
+        for forbidden in ("ROW LEVEL SECURITY", "CREATE POLICY", "DROP POLICY", "CREATE ROLE",
+                          "ALTER ROLE", "OWNER TO", "DEFAULT PRIVILEGES"):
+            self.assertNotIn(forbidden, sql)
+        self.assertIn("ENABLE ROW LEVEL SECURITY", (ROOT / "services/api/migrations/versions/0007_usage_events.py").read_text())
+        self.assertIn("FORCE ROW LEVEL SECURITY", (ROOT / "services/api/migrations/versions/0007_usage_events.py").read_text())
+        receipt_source = (ROOT / "services/api/src/jous_api/economic_receipts.py").read_text()
+        self.assertIn('"cached_input_tokens"', receipt_source)
+        self.assertIn("cached_input_tokens", ECONOMIC_PROCESSOR_USAGE_COLUMNS)
 
     def test_journal_semantics_bind_posting_to_receipt(self):
         self.assertIn("COMPUTED_JOUS_COST_V1", self.sql)
