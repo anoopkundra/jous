@@ -15,6 +15,7 @@ from jous_api.config import (
     load_settings,
 )
 from jous_api.database import Database, DatabaseUnavailable
+from jous_api.database_target import PRODUCTION_TARGET
 
 
 HOST = "aws-0-ca-central-1.pooler.supabase.com"
@@ -47,21 +48,21 @@ class MigrationTargetTests(unittest.TestCase):
                 migration_transport.validate_target(url)
 
     def test_missing_and_wrong_ca_fail_closed(self):
-        settings = MigrationSettings(database_url=ADMIN_URL)
+        settings = MigrationSettings(environment="production", database_url=ADMIN_URL)
         with self.assertRaises(migration_transport.TransportRejected):
             migration_transport.connection_arguments(settings)
-        settings = MigrationSettings(database_url=ADMIN_URL, database_ca_file="offline-ca")
+        settings = MigrationSettings(environment="production", database_url=ADMIN_URL, database_ca_file="offline-ca")
         with patch.object(Path, "read_text", return_value="not-the-approved-ca"):
             with self.assertRaises(migration_transport.TransportRejected):
                 migration_transport.connection_arguments(settings)
 
     def test_uses_shared_pinned_hostname_verifying_tls(self):
-        settings = MigrationSettings(database_url=ADMIN_URL, database_ca_file="approved-ca")
+        settings = MigrationSettings(environment="production", database_url=ADMIN_URL, database_ca_file="approved-ca")
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         with patch.object(Path, "read_text", return_value="approved-pem"), \
              patch.object(runtime_transport, "pinned_context", return_value=context) as pin:
             arguments = migration_transport.connection_arguments(settings)
-        pin.assert_called_once_with("approved-pem")
+        pin.assert_called_once_with("approved-pem", PRODUCTION_TARGET)
         self.assertIs(arguments["ssl"], context)
         self.assertEqual(arguments["ssl"].verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(arguments["ssl"].check_hostname)
@@ -73,6 +74,7 @@ class MigrationConfigurationTests(unittest.TestCase):
     def test_migration_loader_accepts_canonical_url_and_propagates_ca(self):
         settings = load_migration_settings({
             "JOUS_MIGRATION_DATABASE_URL": ADMIN_URL,
+            "JOUS_ENVIRONMENT": "production",
             "JOUS_DATABASE_CA_FILE": "operator-pinned-ca.crt",
             "JOUS_DATABASE_TIMEOUT_SECONDS": "4",
             "JOUS_DATABASE_SECURITY_VALIDATION_TIMEOUT_SECONDS": "30",
@@ -130,7 +132,8 @@ class DatabaseTransportSelectionTests(unittest.TestCase):
         database.engine.dispose()
 
     def test_migration_transport_failure_prevents_engine_creation(self):
-        settings = load_migration_settings({"JOUS_MIGRATION_DATABASE_URL": ADMIN_URL})
+        settings = load_migration_settings({"JOUS_MIGRATION_DATABASE_URL": ADMIN_URL,
+                                            "JOUS_ENVIRONMENT": "production"})
         with patch("jous_api.database.create_async_engine") as create:
             with self.assertRaises(DatabaseUnavailable):
                 Database(settings)

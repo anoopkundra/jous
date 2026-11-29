@@ -356,7 +356,8 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIsNone(load_settings({"JOUS_MIGRATION_DATABASE_URL": admin}).database_url)
         with self.assertRaises(ConfigurationError):
             load_migration_settings({"JOUS_DATABASE_URL": runtime})
-        settings = load_migration_settings({"JOUS_DATABASE_URL": runtime, "JOUS_MIGRATION_DATABASE_URL": admin})
+        settings = load_migration_settings({"JOUS_DATABASE_URL": runtime, "JOUS_MIGRATION_DATABASE_URL": admin,
+                                            "JOUS_ENVIRONMENT": "production"})
         self.assertEqual(settings.database_url.get_secret_value(), admin)
         self.assertNotIn("admin-secret", repr(settings))
         with self.assertRaises(ConfigurationError) as error:

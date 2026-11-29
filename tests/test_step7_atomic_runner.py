@@ -1017,7 +1017,7 @@ class LocalGates(unittest.TestCase):
 
     def test_runtime_credential_never_falls_back(self):
         with (patch.object(runner,'repository_gate'), patch.dict(runner.os.environ,
-                {'JOUS_DATABASE_URL':URL_TEXT},clear=True), redirect_stdout(io.StringIO()) as output,
+                {'JOUS_ENVIRONMENT':'production','JOUS_DATABASE_URL':URL_TEXT},clear=True), redirect_stdout(io.StringIO()) as output,
                 patch.object(runner,'create_async_engine') as engine):
             self.assertEqual(runner.main(['--confirm-managed-mutation','--approved-execution-sha',APPROVED_SHA,'--ca-file','unused']),1)
             engine.assert_not_called(); self.assertIn('MIGRATION_CREDENTIAL_REQUIRED',output.getvalue())
@@ -1535,6 +1535,8 @@ class CachedJousTests(unittest.TestCase):
     def environment_spy(self, reads):
         original = runner.os.environ.get
         def get(name, *args):
+            if name == 'JOUS_ENVIRONMENT':
+                return 'production'
             if name == 'JOUS_MIGRATION_DATABASE_URL':
                 reads.append(name)
                 return None

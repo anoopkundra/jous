@@ -3,6 +3,28 @@
 These artifacts have not been executed. No local PostgreSQL installation is needed.
 Use the dedicated managed project and Session Pooler with verified TLS.
 
+## Environment-bound database targets
+
+Runtime, migration and economic-processor transports share the typed
+`jous_api.database_target.DatabaseTargetContract`. Database URLs are validated
+against that independent contract; they do not select or authorize a target.
+Production remains pinned to its existing host, project, database, project-qualified
+roles, Session Pooler port and CA fingerprint. A managed Development connection
+requires an explicit `JOUS_DATABASE_TARGET_CONTRACT` JSON value bound to
+`JOUS_ENVIRONMENT=development`; there is no Development default, and a contract
+matching the Production project or Step 7 manifest is rejected. A regional host
+or CA may be shared only when independently verified for Dev. Unknown or
+missing environments fail closed for managed connection setup. Both URL validation
+and the post-connect logical-role/security checks remain required.
+
+The current Step 7 policy/catalog evidence is Production-specific. The atomic
+runner therefore rejects Development until a separately reviewed Development
+target manifest and corresponding Step 7 policy evidence are committed and
+approved. Do not copy, regenerate from a live target, or relabel Production
+catalog evidence as a Development baseline. TLS continues to require the exact
+contract CA fingerprint, certificate validation and hostname verification; no
+URL query override or TLS downgrade is accepted.
+
 ## Mandatory managed-change stop
 
 Before any mutation, capture the target fingerprint, PostgreSQL version, migration

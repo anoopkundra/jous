@@ -4,25 +4,27 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from . import runtime_transport
+from .database_target import PRODUCTION_TARGET, TargetContractRejected, approved_target
 
-HOST = runtime_transport.HOST
-PROJECT = runtime_transport.PROJECT
-CA_SHA = runtime_transport.CA_SHA
+HOST = PRODUCTION_TARGET.host
+PROJECT = PRODUCTION_TARGET.project_ref
+CA_SHA = PRODUCTION_TARGET.ca_sha256
 
 
 class TransportRejected(ValueError):
     """Safe migration transport rejection without supplied configuration."""
 
 
-def validate_target(secret):
+def validate_target(secret, contract=PRODUCTION_TARGET):
     try:
+        contract.validate()
         parsed = urlsplit(secret)
         if not (parsed.scheme in ("postgres", "postgresql")
-                and parsed.hostname == HOST
-                and parsed.port == 5432
-                and parsed.path == "/postgres"
+                and parsed.hostname == contract.host
+                and parsed.port == contract.port
+                and parsed.path == "/" + contract.database
                 and not parsed.query and not parsed.fragment
-                and unquote(parsed.username or "") == "postgres." + PROJECT
+                and unquote(parsed.username or "") == contract.migration_role + "." + contract.project_ref
                 and bool(parsed.password)):
             raise ValueError
     except Exception:
@@ -30,14 +32,18 @@ def validate_target(secret):
 
 
 def connection_arguments(settings):
-    validate_target(settings.database_url.get_secret_value())
+    try:
+        contract = approved_target(settings.environment, settings.database_target_contract)
+        validate_target(settings.database_url.get_secret_value(), contract)
+    except TargetContractRejected:
+        raise TransportRejected("MIGRATION_TRANSPORT_REJECTED") from None
     try:
         if not settings.database_ca_file:
             raise ValueError
         # Share the exact certificate pinning and mandatory hostname-verifying
         # CERT_REQUIRED context implementation used by the runtime contract.
         context = runtime_transport.pinned_context(
-            Path(settings.database_ca_file).read_text(encoding="ascii"))
+            Path(settings.database_ca_file).read_text(encoding="ascii"), contract)
         return {"ssl": context, "timeout": settings.database_timeout_seconds,
                 "target_session_attrs": "any"}
     except Exception:

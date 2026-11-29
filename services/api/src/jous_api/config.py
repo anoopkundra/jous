@@ -8,6 +8,8 @@ from urllib.parse import urlsplit, unquote
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
+from .database_target import TargetContractRejected, approved_target, is_loopback_host
+
 
 class ConfigurationError(ValueError):
     """Safe configuration failure containing no supplied values."""
@@ -35,6 +37,7 @@ class Settings(BaseModel):
     database_timeout_seconds: float = Field(default=5.0, ge=0.1, le=30, allow_inf_nan=False)
     database_security_validation_timeout_seconds: float = Field(default=20.0, ge=0.1, le=30, allow_inf_nan=False)
     database_ca_file: str | None = Field(default=None, max_length=1024)
+    database_target_contract: str | None = Field(default=None, max_length=4096, repr=False)
     auth_issuer: str | None = Field(default=None, max_length=255)
     auth_audience: str = "authenticated"
     auth_jwks_url: str | None = Field(default=None, max_length=512)
@@ -81,6 +84,16 @@ class Settings(BaseModel):
                 valid = False
             if not valid:
                 raise ValueError("JOUS_ECONOMIC_PROCESSOR_DATABASE_URL is invalid")
+        urls = [value.get_secret_value() for value in
+                (self.database_url, self.economic_processor_database_url) if value is not None]
+        requires_target = self.environment == "production" and bool(urls)
+        requires_target = requires_target or (self.environment == "development" and any(
+            not is_loopback_host(urlsplit(value).hostname) for value in urls))
+        if requires_target:
+            try:
+                approved_target(self.environment, self.database_target_contract)
+            except TargetContractRejected:
+                raise ValueError("Invalid JOUS_DATABASE_TARGET_CONTRACT") from None
         return self
 
     @model_validator(mode="after")
@@ -150,6 +163,18 @@ class MigrationSettings(Settings):
 def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     """Explicit mappings make tests independent of the process environment."""
     source = os.environ if environ is None else environ
+    # A remote URL cannot select an environment by relying on Settings' local
+    # development default. Require the operator to bind it explicitly first.
+    if "JOUS_ENVIRONMENT" not in source:
+        for variable in ("JOUS_DATABASE_URL", "JOUS_ECONOMIC_PROCESSOR_DATABASE_URL"):
+            raw = source.get(variable)
+            if raw:
+                try:
+                    host = urlsplit(raw).hostname
+                except ValueError:
+                    host = None
+                if host and not is_loopback_host(host):
+                    raise ConfigurationError("Managed database configuration requires JOUS_ENVIRONMENT")
     names = {
         "environment": "JOUS_ENVIRONMENT",
         "service_name": "JOUS_SERVICE_NAME",
@@ -170,6 +195,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         "database_timeout_seconds": "JOUS_DATABASE_TIMEOUT_SECONDS",
         "database_security_validation_timeout_seconds": "JOUS_DATABASE_SECURITY_VALIDATION_TIMEOUT_SECONDS",
         "database_ca_file": "JOUS_DATABASE_CA_FILE",
+        "database_target_contract": "JOUS_DATABASE_TARGET_CONTRACT",
         "auth_issuer": "JOUS_AUTH_ISSUER",
         "auth_audience": "JOUS_AUTH_AUDIENCE",
         "auth_jwks_url": "JOUS_AUTH_JWKS_URL",
@@ -190,14 +216,19 @@ def load_migration_settings(environ: Mapping[str, str] | None = None) -> Migrati
     value = source.get("JOUS_MIGRATION_DATABASE_URL")
     if not value:
         raise ConfigurationError("Migrations require JOUS_MIGRATION_DATABASE_URL")
+    environment = source.get("JOUS_ENVIRONMENT")
+    if environment not in {"production", "development"}:
+        raise ConfigurationError("Migrations require an explicit JOUS_ENVIRONMENT")
     # Reuse PostgreSQL validation without ingesting runtime/authentication settings.
     try:
         settings = load_settings({"JOUS_DATABASE_URL": value,
-            "JOUS_ENVIRONMENT": source.get("JOUS_ENVIRONMENT", "development"),
+            "JOUS_ENVIRONMENT": environment,
             "JOUS_DATABASE_TIMEOUT_SECONDS": source.get("JOUS_DATABASE_TIMEOUT_SECONDS", "5"),
             "JOUS_DATABASE_SECURITY_VALIDATION_TIMEOUT_SECONDS": source.get(
                 "JOUS_DATABASE_SECURITY_VALIDATION_TIMEOUT_SECONDS", "20"),
-            "JOUS_DATABASE_CA_FILE": source.get("JOUS_DATABASE_CA_FILE", "")})
+            "JOUS_DATABASE_CA_FILE": source.get("JOUS_DATABASE_CA_FILE", ""),
+            **({"JOUS_DATABASE_TARGET_CONTRACT": source["JOUS_DATABASE_TARGET_CONTRACT"]}
+               if "JOUS_DATABASE_TARGET_CONTRACT" in source else {})})
         return MigrationSettings.model_validate(settings.model_dump())
     except ConfigurationError:
         raise ConfigurationError("Invalid migration configuration") from None

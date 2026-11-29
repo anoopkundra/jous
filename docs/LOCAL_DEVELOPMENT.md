@@ -60,6 +60,7 @@ an active environment. No secrets are required for local process-health checks.
 | JOUS_API_HOST | 127.0.0.1; bind hostname/IP |
 | JOUS_API_PORT | 8000; integer 1–65535 |
 | JOUS_DATABASE_URL | optional locally; required in production, PostgreSQL URL with host/database |
+| JOUS_DATABASE_TARGET_CONTRACT | required for managed Development URLs; complete non-secret JSON target contract, never inferred from the URL; Production stays pinned and accepts no alternate contract |
 | JOUS_DATABASE_TIMEOUT_SECONDS | 5 seconds; finite number from 0.1 to 30 |
 | JOUS_DATABASE_SECURITY_VALIDATION_TIMEOUT_SECONDS | 20 seconds; finite number from 0.1 to 30; bounds mandatory runtime security certification only |
 
@@ -69,6 +70,14 @@ requests connectivity. For tests,
 `load_settings({ ... })` avoids process-environment inheritance, and
 `create_app(Settings(environment="test"))` allows explicit application setup.
 Production configuration errors report variable names, not supplied values.
+Managed PostgreSQL connection validation binds the URL to the selected environment
+and target contract: project reference, exact host/port/database, pooler mode,
+logical role names, CA fingerprint and Step 7 manifest identity. Development has
+no default managed target; missing or Production-matching Development metadata
+fails closed. A Development contract may use a regional host or CA also used by
+Production only when those values are explicitly verified for Dev; the project
+reference and Step 7 manifest identity must remain Development-specific. Production
+continues to use its fixed reviewed target.
 No CORS middleware is needed by the current static frontend, which does not
 call the API. Origin configuration will be introduced with actual connectivity.
 

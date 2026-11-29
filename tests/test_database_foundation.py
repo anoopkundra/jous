@@ -284,6 +284,7 @@ class DatabaseConfigurationTests(unittest.TestCase):
         from jous_api.config import load_migration_settings
         settings = load_migration_settings({
             "JOUS_MIGRATION_DATABASE_URL": "postgresql://admin:secret@host/db",
+            "JOUS_ENVIRONMENT": "production",
             "JOUS_DATABASE_TIMEOUT_SECONDS": "4",
             "JOUS_DATABASE_SECURITY_VALIDATION_TIMEOUT_SECONDS": "30",
         })

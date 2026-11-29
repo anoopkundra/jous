@@ -200,7 +200,7 @@ def install_source_importer():
     sys.meta_path.insert(0, Finder())
 
 
-def approved_ca(pem):
+def approved_ca(pem, expected_sha=None):
     # Full match rules out bundles, PEM preambles and ignored trailing input.
     require(isinstance(pem, str) and re.fullmatch(
         r'\s*-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n\t ]+\r?\n-----END CERTIFICATE-----\s*',
@@ -211,7 +211,7 @@ def approved_ca(pem):
         compact = re.sub(r'[\r\n\t ]', '', payload)
         der = base64.b64decode(compact, validate=True)
         require(base64.b64encode(der).decode('ascii') == compact, 'CA_BASE64')
-        require(hashlib.sha256(der).hexdigest() == CA_SHA, 'CA_FINGERPRINT')
+        require(hashlib.sha256(der).hexdigest() == (CA_SHA if expected_sha is None else expected_sha), 'CA_FINGERPRINT')
         # DER cadata loads precisely this certificate and no default trust roots.
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.load_verify_locations(cadata=der)
@@ -842,20 +842,33 @@ def collect_public_inventory(c):
     return {'relations': relations, 'routines': routines, 'bindings': bindings}
 
 
-def connection_gate(secret, ca_path):
+def connection_gate(secret, ca_path, target_contract=None, manifest_sha256=None):
+    # Production defaults to the immutable existing identity. A non-production
+    # contract must be explicitly supplied after repository attestation.
+    project = PROJECT if target_contract is None else target_contract.project_ref
+    host = 'aws-0-ca-central-1.pooler.supabase.com' if target_contract is None else target_contract.host
+    port = 5432 if target_contract is None else target_contract.port
+    database = 'postgres' if target_contract is None else target_contract.database
+    admin_role = 'postgres' if target_contract is None else target_contract.migration_role
+    ca_sha = CA_SHA if target_contract is None else target_contract.ca_sha256
     try:
+        if target_contract is not None:
+            target_contract.validate()
+            require(target_contract.step7_manifest_sha256 ==
+                    (MANIFEST_SHA if manifest_sha256 is None else manifest_sha256),
+                    'TARGET_MANIFEST_IDENTITY')
         raw = urlsplit(secret)
         url = make_url(secret).set(drivername='postgresql+asyncpg')
         require(raw.scheme in ('postgres', 'postgresql') and not raw.query and not raw.fragment
-                and not url.query and url.database == 'postgres' and url.port == 5432
-                and url.username == 'postgres.' + PROJECT
-                and bool(url.host) and re.fullmatch(r'[a-z0-9-]+\.pooler\.supabase\.com', url.host),
+                and not url.query and url.database == database and url.port == port
+                and url.username == admin_role + '.' + project
+                and url.host == host and re.fullmatch(r'[a-z0-9-]+\.pooler\.supabase\.com', url.host),
                 'TARGET_REJECTED')
         args, effective = dialect().create_connect_args(url)
         require(not args and effective == {'host': url.host, 'database': 'postgres',
                 'user': url.username, 'password': url.password, 'port': 5432}, 'TARGET_OVERRIDE')
         pem = Path(ca_path).read_text(encoding='ascii')
-        context = approved_ca(pem)
+        context = approved_ca(pem, ca_sha)
         return url, context
     except Stop:
         raise
@@ -1464,17 +1477,34 @@ def main(argv=None):
         cached_jous_gate()
         trusted_launch_gate()
         repository_gate(args.approved_execution_sha)
+        # Recheck immediately after repository attestation: the gate itself
+        # may import code, so reject any cached Jous module before reading
+        # configuration or importing the shared target contract.
+        cached_jous_gate()
         global _APPROVED_SHA
         _APPROVED_SHA = args.approved_execution_sha
+        environment = os.environ.get('JOUS_ENVIRONMENT')
+        require(environment in ('production', 'development'), 'TARGET_ENVIRONMENT_REQUIRED')
+        target_module = verified_module(
+            'step7_database_target', ROOT/'services/api/src/jous_api/database_target.py')
+        try:
+            target_contract = target_module.approved_target(
+                environment, os.environ.get('JOUS_DATABASE_TARGET_CONTRACT'))
+        except Exception:
+            raise Stop('TARGET_CONTRACT_REJECTED') from None
+        # The Step 7 policy amendments and catalog manifest currently attest
+        # only Production. Never reinterpret them as a Development baseline.
+        require(environment == 'production' and
+                target_contract.step7_manifest_sha256 == MANIFEST_SHA,
+                'STEP7_TARGET_MANIFEST_NOT_APPROVED')
         public_contract()
         final_gate(execution_contract().load_final_contract)
-        install_source_importer()
         load_dependencies()
         cached_jous_gate()
         require(args.ca_file is not None, 'CA_REQUIRED')
         secret = os.environ.get('JOUS_MIGRATION_DATABASE_URL')
         require(bool(secret), 'MIGRATION_CREDENTIAL_REQUIRED')
-        url, context = connection_gate(secret,args.ca_file)
+        url, context = connection_gate(secret,args.ca_file,target_contract,MANIFEST_SHA)
         engine = create_async_engine(url,poolclass=NullPool,echo=False,hide_parameters=True,
             connect_args={'ssl':context,'timeout':10,'command_timeout':30})
         result = asyncio.run(execute(engine))
