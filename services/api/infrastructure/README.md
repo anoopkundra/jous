@@ -50,6 +50,20 @@ administrator must be able to create the private schema, assign helper ownership
 and manage policies on the four Jous tables. Never solve insufficient authority by
 giving runtime privileged membership. Record any separately approved admin grants.
 
+The same pre-migration bootstrap establishes `jous_economic_processor` with LOGIN,
+NOINHERIT and no privileged attributes or memberships, plus only `USAGE` on
+`public`. An existing processor role is accepted only when its attributes,
+membership, ownership and schema-access contract already match; an incompatible
+role stops bootstrap without repair. Do not set a password in this SQL. Migrations
+0001-0008 do not require the processor role; it must exist before 0009. Execute this
+reviewed bootstrap before the canonical migration chain (and before 0001 when
+bootstrapping the existing runtime/security-reader roles).
+
+DEV.1B follow-up boundary: `economic_receipts` reads
+`usage_events.cached_input_tokens`, but the processor ACL through migration 0016
+does not grant that column. DEV.1A intentionally does not change that ACL; DEV.1B
+must add it in a new successor migration after 0016.
+
 ## Ordering
 
 1. Complete offline tests and security review.
