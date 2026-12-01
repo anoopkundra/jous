@@ -53,6 +53,7 @@ Customer policy, quality, privacy, security, reliability and commercial eligibil
 | BYOC / customer-owned capacity economics | Enterprise economics | Compare customer cloud commitments, private GPUs, private deployments and enterprise contracts with external inference supply | None now | Enterprise customers bring meaningful committed/private capacity |
 | Broader AI Economic Marketplace | Ecosystem / rewards | Offer economically relevant infrastructure/services; allow eligible rewards/promotions toward purchases | None now | Core economic loop is proven and partner/customer demand exists |
 | Jous AI Economics Index | Content/data product | Independent AI-economics intelligence and authority | None now | Begin with credible external data; add privacy-safe aggregated Jous data only when scale/governance permit |
+| PartnerStack | Partner ecosystem / PRM infrastructure | Partner discovery, recruitment, onboarding, referral attribution, commission/payout administration and Jous distribution-channel management | None now | Partner volume makes one-by-one administration inefficient or Jous launches a formal referral/reseller/distribution program |
 
 ---
 
@@ -118,7 +119,47 @@ Partner-funded rewards, credits, promotions and discounts may help customers acq
 
 ---
 
-## 7. Aggregated purchasing power
+## 7. Partner ecosystem strategy
+
+Jous should be able to build its partner ecosystem through **both direct strategic relationships and network-scale partner infrastructure**.
+
+### Direct strategic partnerships
+
+Jous should continue to approach economically or architecturally important partners directly when the relationship may involve negotiated pricing, credits, capacity, product integration, special rewards economics, data/telemetry arrangements, or other strategic terms.
+
+Potential categories include major model providers, inference providers, cloud/compute providers, memory/context platforms, hosting/deployment providers, databases, observability/evaluation platforms and other strategically important AI infrastructure.
+
+These relationships are too important to outsource entirely to a partner network.
+
+### Partner-network / PRM route
+
+Platforms such as **PartnerStack** may be evaluated post-MVP as commodity partner-ecosystem infrastructure for functions such as:
+
+- partner discovery and recruitment;
+- partner onboarding and program administration;
+- affiliate/referral attribution;
+- reseller/co-sell or distribution programs where appropriate;
+- commission administration and payouts;
+- scaling a long-tail partner ecosystem without one-by-one manual administration.
+
+This can operate in two directions:
+
+1. **Technology/marketplace partners** — ecosystem companies whose products or services may be economically useful to Jous customers.
+2. **Jous distribution partners** — agencies, consultants, developers, MSPs, creators and other partners that may introduce customers to Jous.
+
+PartnerStack or a similar PRM platform should **not** become the Jous AI Economic Marketplace or the authority for Jous economic recommendations. Jous must continue to own economic ranking/recommendation logic, customer eligibility, rewards economics, marketplace intelligence and measurement of customer economic outcomes.
+
+Canonical approach:
+
+> **Direct strategic partnerships + network-scale partner infrastructure + Jous-owned economic marketplace intelligence.**
+
+Commercial partner relationships must not override the existing principle that marketplace recommendations are driven by **customer economics first; commercial relationships second**.
+
+No PartnerStack dependency or integration is authorized by this register. Evaluate it only when partner volume/program complexity justifies PRM infrastructure.
+
+---
+
+## 8. Aggregated purchasing power
 
 At scale, Jous may use aggregated customer demand to negotiate improved economics without becoming an inference provider.
 
@@ -138,7 +179,7 @@ The strategic asset is **demand + economic intelligence + allocation trust**, no
 
 ---
 
-## 8. Jous AI Economics Index
+## 9. Jous AI Economics Index
 
 Jous should eventually create a public **Jous AI Economics Index**.
 
@@ -172,7 +213,7 @@ Only when Jous has sufficient scale, permissions, privacy controls and aggregati
 
 ---
 
-## 9. Evaluation framework
+## 10. Evaluation framework
 
 Before any candidate becomes a Jous dependency, supplier, partner or product feature, evaluate at minimum:
 
@@ -191,7 +232,7 @@ Interesting technology alone is not sufficient.
 
 ---
 
-## 10. Living-register process
+## 11. Living-register process
 
 This file is intentionally updateable as Jous learns.
 
@@ -207,7 +248,7 @@ When a candidate is formally evaluated, link the resulting benchmark/decision re
 
 ---
 
-## 11. Current decision
+## 12. Current decision
 
 **No current MVP expansion is authorized by this document.**
 
