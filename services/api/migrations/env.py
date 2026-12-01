@@ -1,6 +1,7 @@
 """Asyncpg migrations through Jous settings; offline SQL requires no credentials."""
 
 import asyncio
+import os
 import re
 import sys
 
@@ -8,6 +9,11 @@ from alembic import context
 
 from jous_api.config import ConfigurationError, load_migration_settings
 from jous_api.database import Database
+from jous_api.development_bootstrap import (
+    authorize_checkpoint_verification,
+    authorize_migration,
+    resolve_alembic_authority,
+)
 from jous_api.models import Base
 from jous_api import task_models  # explicitly register only approved additive tables
 from jous_api import usage_event_models  # V1.4B UsageEvent table metadata
@@ -124,6 +130,20 @@ def include_name(name, type_, parent_names):
 
 
 def run_migrations(connection):
+    if os.environ.get("JOUS_ENVIRONMENT") == "development":
+        command = _alembic_command_name()
+        revision = context.get_revision_argument()
+        authority = _development_command_authority(
+            os.environ.get("JOUS_ENVIRONMENT"),
+            os.environ.get("JOUS_DATABASE_TARGET_CONTRACT"),
+            os.environ.get("JOUS_MIGRATION_PURPOSE"), command, revision)
+        current = _current_revision_without_creating_table(connection)
+        if command == "upgrade":
+            authorize_migration(authority, command=command, revision=revision,
+                                current_revision=current)
+        else:
+            authorize_checkpoint_verification(authority, command=command,
+                revision=None, current_revision=current)
     context.configure(connection=connection, target_metadata=Base.metadata,
                       include_schemas=True, include_name=include_name,
                       version_table_schema="public", compare_type=True)
@@ -131,9 +151,45 @@ def run_migrations(connection):
         context.run_migrations()
 
 
+def _alembic_command_name():
+    options = getattr(context.config, "cmd_opts", None)
+    command = getattr(options, "cmd", None)
+    if isinstance(command, tuple) and command:
+        command = command[0]
+    return getattr(command, "__name__", None)
+
+
+def _development_command_authority(environment, target_configuration, purpose,
+                                    command, revision):
+    return resolve_alembic_authority(environment, target_configuration, purpose,
+        command=command, revision=revision)
+
+
+def _current_revision_without_creating_table(connection):
+    present = connection.exec_driver_sql(
+        "SELECT pg_catalog.to_regclass('public.alembic_version') IS NOT NULL").scalar_one()
+    if not present:
+        return None
+    revisions = list(connection.exec_driver_sql(
+        "SELECT version_num FROM public.alembic_version").scalars())
+    if len(revisions) != 1:
+        return "UNEXPECTED_REVISION_STATE"
+    return revisions[0]
+
+
 async def run_online():
     global _FAILURE_STAGE
     _FAILURE_STAGE = "SETTINGS"
+    environment = os.environ.get("JOUS_ENVIRONMENT")
+    if environment == "development":
+        command = _alembic_command_name()
+        revision = context.get_revision_argument()
+        authority = _development_command_authority(environment,
+            os.environ.get("JOUS_DATABASE_TARGET_CONTRACT"),
+            os.environ.get("JOUS_MIGRATION_PURPOSE"), command, revision)
+        if command == "upgrade":
+            authorize_migration(authority, command=command, revision=revision,
+                                current_revision=None)
     settings = load_migration_settings()
     _FAILURE_STAGE = "DATABASE_CONSTRUCTION"
     database = Database(settings)
@@ -152,11 +208,22 @@ async def run_online():
 
 def main():
     if context.is_offline_mode():
+        if os.environ.get("JOUS_ENVIRONMENT") == "development":
+            command = _alembic_command_name()
+            revision = context.get_revision_argument()
+            authority = _development_command_authority(
+                os.environ.get("JOUS_ENVIRONMENT"),
+                os.environ.get("JOUS_DATABASE_TARGET_CONTRACT"),
+                os.environ.get("JOUS_MIGRATION_PURPOSE"), command, revision)
+            authorize_migration(authority, command=command,
+                revision=revision, current_revision=None)
         context.configure(dialect_name="postgresql", literal_binds=True,
                           target_metadata=Base.metadata, version_table_schema="public")
         with context.begin_transaction():
             context.run_migrations()
     elif context.config.attributes.get("connection") is not None:
+        if os.environ.get("JOUS_ENVIRONMENT") == "development":
+            raise RuntimeError("DEVELOPMENT_CONNECTION_INJECTION_REJECTED")
         run_migrations(context.config.attributes["connection"])
     else:
         # Migration failures must not print driver exceptions containing secrets.

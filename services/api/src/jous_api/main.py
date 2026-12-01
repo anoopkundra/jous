@@ -6,7 +6,7 @@ import json
 import sys
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from .config import ConfigurationError, Settings, load_settings
+from .config import ConfigurationError, MigrationSettings, Settings, load_settings
 from .database import Database
 from .identity import AccessDenied
 from .middleware import RequestBoundary
@@ -25,6 +25,8 @@ def create_app(settings: Settings | None = None, *, database_factory=None) -> Fa
                           "environment": "unknown", "event": "configuration_failed",
                           "request_id": None, "detail": str(error)}), file=sys.stderr)
         raise
+    if isinstance(settings, MigrationSettings):
+        raise ConfigurationError("Migration settings cannot configure the application")
     logger = application_logger(settings)
     database = (database_factory or Database)(settings)
     verifier = (SupabaseVerifier(settings.auth_issuer, settings.auth_audience, settings.auth_jwks_url)

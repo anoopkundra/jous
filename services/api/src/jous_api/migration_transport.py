@@ -5,6 +5,10 @@ from urllib.parse import unquote, urlsplit
 
 from . import runtime_transport
 from .database_target import PRODUCTION_TARGET, TargetContractRejected, approved_target
+from .development_bootstrap import (
+    BootstrapPurpose,
+    resolve_bootstrap_authority,
+)
 
 HOST = PRODUCTION_TARGET.host
 PROJECT = PRODUCTION_TARGET.project_ref
@@ -17,7 +21,8 @@ class TransportRejected(ValueError):
 
 def validate_target(secret, contract=PRODUCTION_TARGET):
     try:
-        contract.validate()
+        validator = getattr(contract, "validate", None) or getattr(contract, "validate_identity")
+        validator()
         parsed = urlsplit(secret)
         if not (parsed.scheme in ("postgres", "postgresql")
                 and parsed.hostname == contract.host
@@ -33,9 +38,16 @@ def validate_target(secret, contract=PRODUCTION_TARGET):
 
 def connection_arguments(settings):
     try:
-        contract = approved_target(settings.environment, settings.database_target_contract)
+        if (settings.environment == "development" and
+                getattr(settings, "migration_purpose", "standard") == "development_bootstrap"):
+            authority = resolve_bootstrap_authority(
+                settings.environment, settings.database_target_contract,
+                BootstrapPurpose.MIGRATE_TO_0001)
+            contract = authority.target
+        else:
+            contract = approved_target(settings.environment, settings.database_target_contract)
         validate_target(settings.database_url.get_secret_value(), contract)
-    except TargetContractRejected:
+    except Exception:
         raise TransportRejected("MIGRATION_TRANSPORT_REJECTED") from None
     try:
         if not settings.database_ca_file:

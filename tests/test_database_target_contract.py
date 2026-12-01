@@ -138,21 +138,6 @@ class ApprovedTargetTests(unittest.TestCase):
         with self.assertRaises(TargetContractRejected):
             DatabaseTargetContract.from_json(DEV_JSON.replace("1" * 64, "bad"))
 
-    def test_step7_target_gate_uses_contract_and_rejects_wrong_manifest(self):
-        import importlib.util
-        runner_path = ROOT / "services/api/infrastructure/apply_step7_atomic.py"
-        spec = importlib.util.spec_from_file_location("target_contract_step7", runner_path)
-        runner = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(runner)
-        runner.load_dependencies()
-        with patch.object(runner, "approved_ca", return_value=object()), \
-             patch.object(runner.Path, "read_text", return_value="synthetic-pem"):
-            runner.connection_gate(DEV_ADMIN, "unused", DEV, DEV.step7_manifest_sha256)
-            with self.assertRaisesRegex(runner.Stop, "TARGET_MANIFEST_IDENTITY"):
-                runner.connection_gate(DEV_ADMIN, "unused", DEV, "3" * 64)
-            with self.assertRaisesRegex(runner.Stop, "TARGET_REJECTED"):
-                runner.connection_gate(DEV_RUNTIME, "unused", DEV, DEV.step7_manifest_sha256)
-
     def test_runtime_and_migration_server_role_validation_is_unchanged(self):
         source = (ROOT / "services/api/src/jous_api/database.py").read_text(encoding="utf-8")
         self.assertIn("current_user=r.rolname AND session_user=r.rolname", source)

@@ -25,7 +25,9 @@ class TargetContractRejected(ValueError):
 
 
 @dataclass(frozen=True)
-class DatabaseTargetContract:
+class DatabaseTargetIdentity:
+    """Environment-bound database identity, independent of Step 7 evidence."""
+
     environment: str
     project_ref: str
     host: str
@@ -36,9 +38,8 @@ class DatabaseTargetContract:
     migration_role: str
     economic_processor_role: str
     ca_sha256: str
-    step7_manifest_sha256: str
 
-    def validate(self):
+    def validate_identity(self):
         if self.environment not in {"production", "development"}:
             raise TargetContractRejected("TARGET_ENVIRONMENT")
         if (not _PROJECT.fullmatch(self.project_ref) or
@@ -49,8 +50,48 @@ class DatabaseTargetContract:
                 self.runtime_role != "jous_runtime" or
                 self.migration_role != "postgres" or
                 self.economic_processor_role != "jous_economic_processor" or
-                not _HEX.fullmatch(self.ca_sha256) or
-                not _HEX.fullmatch(self.step7_manifest_sha256)):
+                not _HEX.fullmatch(self.ca_sha256)):
+            raise TargetContractRejected("TARGET_CONTRACT_SHAPE")
+        return self
+
+    @classmethod
+    def from_identity_json(cls, raw):
+        fields = {
+            "environment", "project_ref", "host", "port", "database",
+            "transport_mode", "runtime_role", "migration_role",
+            "economic_processor_role", "ca_sha256",
+        }
+        try:
+            if type(raw) is not str or len(raw) > 4096:
+                raise TargetContractRejected("TARGET_CONTRACT_SIZE")
+            def unique_pairs(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise TargetContractRejected("TARGET_CONTRACT_DUPLICATE")
+                    result[key] = value
+                return result
+            value = json.loads(raw, object_pairs_hook=unique_pairs)
+            if type(value) is not dict or set(value) != fields:
+                raise TargetContractRejected("TARGET_CONTRACT_FIELDS")
+            if any(type(value[key]) is not str for key in fields - {"port"}) or type(value["port"]) is not int:
+                raise TargetContractRejected("TARGET_CONTRACT_TYPES")
+            return cls(**value).validate_identity()
+        except TargetContractRejected:
+            raise
+        except Exception:
+            raise TargetContractRejected("TARGET_CONTRACT_INVALID") from None
+
+
+@dataclass(frozen=True)
+class DatabaseTargetContract(DatabaseTargetIdentity):
+    """Canonical database identity bound to reviewed Step 7 evidence."""
+
+    step7_manifest_sha256: str
+
+    def validate(self):
+        self.validate_identity()
+        if not _HEX.fullmatch(self.step7_manifest_sha256):
             raise TargetContractRejected("TARGET_CONTRACT_SHAPE")
         if self.environment == "development" and (
                 self.project_ref == PRODUCTION_PROJECT or
@@ -60,11 +101,9 @@ class DatabaseTargetContract:
 
     @classmethod
     def from_json(cls, raw):
-        fields = {
-            "environment", "project_ref", "host", "port", "database",
-            "transport_mode", "runtime_role", "migration_role",
-            "economic_processor_role", "ca_sha256", "step7_manifest_sha256",
-        }
+        fields = {"environment", "project_ref", "host", "port", "database",
+                  "transport_mode", "runtime_role", "migration_role",
+                  "economic_processor_role", "ca_sha256", "step7_manifest_sha256"}
         try:
             if type(raw) is not str or len(raw) > 4096:
                 raise TargetContractRejected("TARGET_CONTRACT_SIZE")

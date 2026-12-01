@@ -9,6 +9,7 @@ from urllib.parse import urlsplit, unquote
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
 from .database_target import TargetContractRejected, approved_target, is_loopback_host
+from .development_bootstrap import BootstrapRejected, resolve_bootstrap_target
 
 
 class ConfigurationError(ValueError):
@@ -91,8 +92,12 @@ class Settings(BaseModel):
             not is_loopback_host(urlsplit(value).hostname) for value in urls))
         if requires_target:
             try:
-                approved_target(self.environment, self.database_target_contract)
-            except TargetContractRejected:
+                if (isinstance(self, MigrationSettings) and
+                        self.migration_purpose == "development_bootstrap"):
+                    resolve_bootstrap_target(self.environment, self.database_target_contract)
+                else:
+                    approved_target(self.environment, self.database_target_contract)
+            except (TargetContractRejected, BootstrapRejected):
                 raise ValueError("Invalid JOUS_DATABASE_TARGET_CONTRACT") from None
         return self
 
@@ -159,6 +164,8 @@ class Settings(BaseModel):
 class MigrationSettings(Settings):
     """Explicit admin-only settings type; never produced by runtime loading."""
 
+    migration_purpose: Literal["standard", "development_bootstrap"] = "standard"
+
 
 def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     """Explicit mappings make tests independent of the process environment."""
@@ -219,6 +226,25 @@ def load_migration_settings(environ: Mapping[str, str] | None = None) -> Migrati
     environment = source.get("JOUS_ENVIRONMENT")
     if environment not in {"production", "development"}:
         raise ConfigurationError("Migrations require an explicit JOUS_ENVIRONMENT")
+    purpose = source.get("JOUS_MIGRATION_PURPOSE", "standard")
+    if environment == "development":
+        if purpose != "development_bootstrap":
+            raise ConfigurationError("Development migrations require bootstrap authority")
+        try:
+            return MigrationSettings.model_validate({
+                "environment": environment,
+                "database_url": value,
+                "database_target_contract": source.get("JOUS_DATABASE_TARGET_CONTRACT"),
+                "database_ca_file": source.get("JOUS_DATABASE_CA_FILE"),
+                "database_timeout_seconds": source.get("JOUS_DATABASE_TIMEOUT_SECONDS", "5"),
+                "database_security_validation_timeout_seconds": source.get(
+                    "JOUS_DATABASE_SECURITY_VALIDATION_TIMEOUT_SECONDS", "20"),
+                "migration_purpose": purpose,
+            })
+        except (ValidationError, ValueError):
+            raise ConfigurationError("Invalid development bootstrap configuration") from None
+    if purpose != "standard":
+        raise ConfigurationError("Migration purpose is not approved for this environment")
     # Reuse PostgreSQL validation without ingesting runtime/authentication settings.
     try:
         settings = load_settings({"JOUS_DATABASE_URL": value,
@@ -229,6 +255,7 @@ def load_migration_settings(environ: Mapping[str, str] | None = None) -> Migrati
             "JOUS_DATABASE_CA_FILE": source.get("JOUS_DATABASE_CA_FILE", ""),
             **({"JOUS_DATABASE_TARGET_CONTRACT": source["JOUS_DATABASE_TARGET_CONTRACT"]}
                if "JOUS_DATABASE_TARGET_CONTRACT" in source else {})})
-        return MigrationSettings.model_validate(settings.model_dump())
+        return MigrationSettings.model_validate({**settings.model_dump(),
+                                                  "migration_purpose": "standard"})
     except ConfigurationError:
         raise ConfigurationError("Invalid migration configuration") from None
