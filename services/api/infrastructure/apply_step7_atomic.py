@@ -1597,7 +1597,7 @@ def main(argv=None):
         _RESOLVED_AUTHORITY, _RESOLVED_TARGET_CONTRACT = authority, target_contract
         require(authority.confirmation_flag == '--confirm-managed-mutation' and
                 authority.managed_operation_id ==
-                f'jous.step7.atomic.{authority.migration_target}.v1' and
+                'jous.step7.atomic.0002-runtime-rls.v1' and
                 authority.external_execution_sha_required is True and
                 bool(args.approved_execution_sha), 'MANAGED_OPERATION_AUTHORITY')
         public_contract()
