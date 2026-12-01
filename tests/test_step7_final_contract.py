@@ -12,41 +12,44 @@ r=fixture.runner
 f=r.execution_contract()
 
 class M1Tests(unittest.TestCase):
-    def base(self): return json.loads((fixture.ROOT/r.MANIFEST_PATH).read_bytes())
+    def base(self): return json.loads((fixture.ROOT/fixture.PRODUCTION_AUTHORITY.public_manifest.path).read_bytes())
     def test_exact(self):
-        b=f.apply_m1(self.base());self.assertIs(b['referent_bindings']['operators'][0]['oprcanhash'],False)
+        b=f.apply_m1(self.base(),fixture.PRODUCTION_AUTHORITY);self.assertIs(b['referent_bindings']['operators'][0]['oprcanhash'],False)
         r.parse_manifest(f.canonical(b))
     def test_artifact_mutations(self):
-        m=f.load(f.M1_PATH,f.M1_SHA)
+        m=f.load(fixture.PRODUCTION_AUTHORITY.operator_amendment.path,
+                 fixture.PRODUCTION_AUTHORITY.operator_amendment.digest)
         changes=[('oprcanmerge',True),('oprcanhash',True),('oprcanmerge',0),('oprcanhash',1)]
         for key,v in changes:
             changed=copy.deepcopy(m);changed['add_fields'][key]=v
-            with self.subTest(key=key,value=v),patch.object(f,'load',return_value=changed),self.assertRaises(f.ContractRejected):f.apply_m1(self.base())
+            with self.subTest(key=key,value=v),patch.object(f,'load',return_value=changed),self.assertRaises(f.ContractRejected):f.apply_m1(self.base(),fixture.PRODUCTION_AUTHORITY)
         for change in [lambda x:x['add_fields'].pop('oprcanmerge'),
                        lambda x:x.update(evidence_sha256='0'*64),
                        lambda x:x['observation'].update(operator_oid=515),
                        lambda x:x['add_fields'].update(oprname='+')]:
             changed=copy.deepcopy(m);change(changed)
-            with patch.object(f,'load',return_value=changed),self.assertRaises(f.ContractRejected):f.apply_m1(self.base())
+            with patch.object(f,'load',return_value=changed),self.assertRaises(f.ContractRejected):f.apply_m1(self.base(),fixture.PRODUCTION_AUTHORITY)
     def test_existing_field_overwrite(self):
         for change in [lambda x:x['referent_bindings']['operators'][0].update(oprname='+'),
                        lambda x:x['referent_bindings']['operators'][0].update(oprcanmerge=False),
                        lambda x:x['referent_bindings']['operators'].append(copy.deepcopy(x['referent_bindings']['operators'][0]))]:
             b=self.base();change(b)
-            with self.assertRaises(f.ContractRejected):f.apply_m1(b)
+            with self.assertRaises(f.ContractRejected):f.apply_m1(b,fixture.PRODUCTION_AUTHORITY)
     def test_hash_before_parse(self):
         original=Path.read_bytes
         with patch.object(Path,'read_bytes',lambda p:original(p)+b' ' if p.name.endswith('operator514_amendment.json') else original(p)):
-            with self.assertRaisesRegex(f.ContractRejected,'^CONTRACT_HASH$'):f.apply_m1(self.base())
+            with self.assertRaisesRegex(f.ContractRejected,'^CONTRACT_HASH$'):
+                f.apply_m1(self.base(),fixture.PRODUCTION_AUTHORITY)
     def test_duplicate_nonfinite_and_unknown(self):
         for raw in [b'{"x":1,"x":2}',b'{"x":NaN}',b'{"x":Infinity}']:
             with self.assertRaises(f.ContractRejected):f.parse(raw)
-        m=f.load(f.M1_PATH,f.M1_SHA);m['unknown']=False
-        with patch.object(f,'load',return_value=m),self.assertRaisesRegex(f.ContractRejected,'M1_SCHEMA'):f.apply_m1(self.base())
+        m=f.load(fixture.PRODUCTION_AUTHORITY.operator_amendment.path,
+                 fixture.PRODUCTION_AUTHORITY.operator_amendment.digest);m['unknown']=False
+        with patch.object(f,'load',return_value=m),self.assertRaisesRegex(f.ContractRejected,'M1_SCHEMA'):f.apply_m1(self.base(),fixture.PRODUCTION_AUTHORITY)
 
 class TemplateTests(unittest.TestCase):
     def setUp(self):
-        self.contract=f.load_final_contract();self.data=f._read(self.contract,f.ApprovedFinalContract)
+        self.contract=f.load_final_contract(fixture.PRODUCTION_AUTHORITY);self.data=f._read(self.contract,f.ApprovedFinalContract)
         self.material=copy.deepcopy(fixture.final_material(False))
         self.query=lambda c,sql,params=None:copy.deepcopy(self.material[sql])
     def pair(self):
@@ -79,7 +82,7 @@ class TemplateTests(unittest.TestCase):
             else:slots[1]['offset']=slots[0]['offset']
             with self.subTest(action=action),self.assertRaises(f.ContractRejected):
                 # Loader enforces global count as well as slot validation.
-                with patch.object(f,'load',return_value=data):f.load_final_contract()
+                with patch.object(f,'load',return_value=data):f.load_final_contract(fixture.PRODUCTION_AUTHORITY)
     def test_shorter_longer_and_invalid_oid(self):
         for value in [1,4294967295]:
             e,h=self.pair();b=f._read(e,f.VerifiedExistingBindings);b['relations'][0]['oid']=value
@@ -94,11 +97,11 @@ class TemplateTests(unittest.TestCase):
     def test_hash_parent_and_missing_referents(self):
         original=Path.read_bytes
         with patch.object(Path,'read_bytes',lambda p:original(p)+b' ' if p.name.endswith('policy_template_contract.json') else original(p)):
-            with self.assertRaisesRegex(f.ContractRejected,'CONTRACT_HASH'):f.load_final_contract()
+            with self.assertRaisesRegex(f.ContractRejected,'CONTRACT_HASH'):f.load_final_contract(fixture.PRODUCTION_AUTHORITY)
         for action in [lambda d:d['parents'].update(base='0'*64),lambda d:d.pop('builtins'),
                        lambda d:d['builtins'].pop('functions'),lambda d:d.update(migration_execution_approved=True)]:
             data=copy.deepcopy(self.data);action(data)
-            with patch.object(f,'load',return_value=data),self.assertRaises(f.ContractRejected):f.load_final_contract()
+            with patch.object(f,'load',return_value=data),self.assertRaises(f.ContractRejected):f.load_final_contract(fixture.PRODUCTION_AUTHORITY)
     def test_builtin_each_oid_and_identity(self):
         for kind,entries in self.data['builtins'].items():
             for i,row in enumerate(entries):
@@ -208,7 +211,7 @@ class TemplateTests(unittest.TestCase):
             ('io','io_parameter',0,'TYPE_IO_LINKAGE_MISMATCH'),
             ('io','output_typmod',36,'TYPE_IO_LINKAGE_MISMATCH')]:
             data=copy.deepcopy(self.data);data[section][field]=value
-            with self.subTest(section=section,field=field),patch.object(f,'load',return_value=data),self.assertRaisesRegex(f.ContractRejected,gate):f.load_final_contract()
+            with self.subTest(section=section,field=field),patch.object(f,'load',return_value=data),self.assertRaisesRegex(f.ContractRejected,gate):f.load_final_contract(fixture.PRODUCTION_AUTHORITY)
     def test_both_historical_fixture_clause_bytes(self):
         # Independent actual bytes come from frozen historical data, never the instantiator.
         golden=json.loads((fixture.ROOT/'docs/decisions/JOUS.CORE.1A.step7-post0002-policy-golden-candidate.json').read_bytes())
@@ -238,7 +241,7 @@ class TemplateTests(unittest.TestCase):
                     self.assertEqual(row['check_tree'],historic['with_check'])
 
     def test_no_production_optional_contract(self):
-        self.assertIn('execution_contract().load_final_contract()',inspect.getsource(r.public_contract))
+        self.assertIn('execution_contract().load_final_contract(authority)',inspect.getsource(r.public_contract))
         self.assertNotIn('APPROVED_POLICY_CONTRACT',inspect.getsource(r.verify_security))
         self.assertNotIn('amendment_candidate',inspect.getsource(r.public_contract))
         self.assertEqual(list(inspect.signature(r.public_contract).parameters),[])

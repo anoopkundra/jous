@@ -16,7 +16,7 @@ spec.loader.exec_module(amendment)
 class AuthorizeAmendmentTests(unittest.TestCase):
     def setUp(self):
         self.contract = copy.deepcopy(amendment.load_amendment()['targeted_contract'])
-        self.base_bytes = (fixtures.ROOT / fixtures.runner.MANIFEST_PATH).read_bytes()
+        self.base_bytes = (fixtures.ROOT / fixtures.PRODUCTION_AUTHORITY.public_manifest.path).read_bytes()
         self.candidate = amendment.build_candidate(self.base_bytes)
         inventory = self.candidate['inventory_contract']
         self.inventory = dict(relations=copy.deepcopy(inventory['relations']),

@@ -21,6 +21,7 @@ import argparse
 import base64
 import asyncio
 import hashlib
+import importlib
 import importlib.util
 from pathlib import Path
 import re
@@ -32,6 +33,11 @@ from urllib.parse import urlsplit
 command = Config = text = dialect = make_url = create_async_engine = NullPool = None
 _APPROVED_SHA = None
 _VERIFIED_SOURCES = {}
+_RESOLVED_AUTHORITY = None
+_RESOLVED_TARGET_CONTRACT = None
+# Digest-keyed parsed source authority only. The file bytes are still re-read
+# and re-hashed at every use; this never caches database observations.
+_AUTHORITY_MANIFEST_CACHE = {}
 
 
 def load_dependencies():
@@ -46,8 +52,6 @@ def load_dependencies():
 
 
 ROOT = Path(__file__).resolve().parents[3]
-MIGRATION_BLOB = 'cae08d9cf548480fb5d064becca1e89ca2dd898b'
-MIGRATION_PATH = 'services/api/migrations/versions/0002_runtime_rls.py'
 IDENTITY_PATHS = ('services/api/infrastructure/apply_step7_atomic.py',
     'services/api/migrations', 'services/api/alembic.ini',
     'services/api/infrastructure/runtime_roles.sql', 'services/api/src/jous_api',
@@ -57,8 +61,6 @@ IDENTITY_PATHS = ('services/api/infrastructure/apply_step7_atomic.py',
     'services/api/infrastructure/step7_operator514_amendment.json',
     'services/api/infrastructure/step7_policy_template_contract.json',
     'services/api/infrastructure/step7_public_compat_manifest.json')
-CA_SHA = '807025ad50d4ed219d2c9c7d299c004f824eb00cf7f65afef607d07b72e6cafa'
-PROJECT = 'aqcixpoorbhjgvdkdjqd'
 TABLES = ('users', 'organizations', 'organization_memberships', 'projects')
 GRANT = ('GRANT jous_security_reader TO postgres '
          'WITH ADMIN FALSE, INHERIT FALSE, SET TRUE GRANTED BY postgres')
@@ -111,7 +113,6 @@ def repository_gate(approved_sha, run=subprocess.run):
                         'ARTIFACT_TREE_MISMATCH')
             else:
                 require(name in artifacts, 'ARTIFACT_MISSING')
-        require(artifacts.get(MIGRATION_PATH) == MIGRATION_BLOB, 'MIGRATION_IDENTITY')
         # Include committed infrastructure siblings as approved imports, but never
         # accept untracked files there or anywhere under src/migrations.
         all_entries = git('ls-tree', '-r', '--full-tree', approved_sha, '--',
@@ -163,11 +164,7 @@ def verified_module(module_id, path):
     require(path.suffix == '.py' and path.is_relative_to(ROOT), 'SOURCE_PATH')
     content = path.read_bytes().replace(b'\r\n', b'\n')
     name = path.relative_to(ROOT).as_posix()
-    if name == MIGRATION_PATH:
-        blob = hashlib.sha1(b'blob ' + str(len(content)).encode() + b'\0' + content).hexdigest()
-        require(blob == MIGRATION_BLOB, 'MIGRATION_IDENTITY')
-    else:
-        require(_VERIFIED_SOURCES.get(name) == content, 'SOURCE_IDENTITY')
+    require(_VERIFIED_SOURCES.get(name) == content, 'SOURCE_IDENTITY')
     module = ModuleType(module_id)
     module.__file__ = str(path)
     module.__package__ = module_id if path.name == '__init__.py' else module_id.rpartition('.')[0]
@@ -200,7 +197,98 @@ def install_source_importer():
     sys.meta_path.insert(0, Finder())
 
 
-def approved_ca(pem, expected_sha=None):
+def resolve_execution_authority(environment, target_configuration):
+    """Resolve the canonical target and its sole reviewed Step 7 authority."""
+    package = None
+    target_module = authority_module = None
+    try:
+        cached_jous_gate()
+        from types import ModuleType
+        package = ModuleType('jous_api')
+        package.__path__ = []
+        sys.modules['jous_api'] = package
+        target_module = verified_module('jous_api.database_target',
+            ROOT/'services/api/src/jous_api/database_target.py')
+        sys.modules['jous_api.database_target'] = target_module
+        authority_module = verified_module('jous_api.step7_execution_authority',
+            ROOT/'services/api/src/jous_api/step7_execution_authority.py')
+        configured_target = target_module.approved_target(environment, target_configuration)
+        if environment == 'production':
+            require(configured_target.canonical_sha256() ==
+                    authority_module.PRODUCTION_TARGET.canonical_sha256(),
+                    'TARGET_CONTRACT_MISMATCH')
+            target = authority_module.PRODUCTION_TARGET
+        else:
+            target = authority_module.DatabaseTargetContract.from_json(target_configuration)
+            require(target.environment == environment, 'TARGET_CONTRACT_MISMATCH')
+        authority = authority_module.resolve_step7_authority(target)
+    except Exception as error:
+        category = str(error)
+        if category in ('NO_APPROVED_DEVELOPMENT_STEP7_AUTHORITY',
+                        'STEP7_ENVIRONMENT_NOT_APPROVED',
+                        'STEP7_TARGET_CONTRACT_MISMATCH',
+                        'DATABASE_TARGET_CONTRACT_REQUIRED'):
+            raise Stop(category) from None
+        if isinstance(error, Stop):
+            raise
+        raise Stop('TARGET_CONTRACT_REJECTED') from None
+    finally:
+        if sys.modules.get('jous_api.step7_execution_authority') is authority_module:
+            del sys.modules['jous_api.step7_execution_authority']
+        if sys.modules.get('jous_api.database_target') is target_module:
+            del sys.modules['jous_api.database_target']
+        if sys.modules.get('jous_api') is package:
+            del sys.modules['jous_api']
+    require(environment == target.environment == authority.environment,
+            'STEP7_AUTHORITY_ENVIRONMENT_MISMATCH')
+    require(target.canonical_sha256() == authority.target_contract_sha256 and
+            target.step7_manifest_sha256 == authority.public_manifest.digest,
+            'STEP7_TARGET_AUTHORITY_MISMATCH')
+    verify_authority_artifacts(authority)
+    return target, authority
+
+
+def verify_authority_artifacts(authority):
+    """Verify every closed reference before credentials or database access."""
+    refs = (authority.public_manifest, authority.catalog_authority,
+            authority.catalog_observations, authority.policy_contract,
+            authority.operator_amendment, authority.realtime_evidence,
+            authority.realtime_validator, authority.migration_0001_git_blob,
+            authority.migration_0002_git_blob, *authority.migration_evidence)
+    require(type(authority.migration_evidence) is tuple and bool(authority.migration_evidence),
+            'STEP7_AUTHORITY_EVIDENCE')
+    for ref in refs:
+        require(type(ref.path) is str and type(ref.digest) is str and
+                re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', ref.digest) is not None,
+                'STEP7_AUTHORITY_REFERENCE')
+        path = ROOT / ref.path
+        require(path.is_file() and not path.is_symlink(), 'STEP7_AUTHORITY_ARTIFACT')
+        raw = path.read_bytes()
+        if ref.algorithm == 'git-blob-sha1':
+            content = raw.replace(b'\r\n', b'\n')
+            actual = hashlib.sha1(b'blob ' + str(len(content)).encode() + b'\0' + content).hexdigest()
+        else:
+            require(ref.algorithm == 'sha256', 'STEP7_AUTHORITY_REFERENCE')
+            actual = hashlib.sha256(raw).hexdigest()
+        require(actual == ref.digest, 'STEP7_AUTHORITY_ARTIFACT_HASH')
+    return True
+
+
+def resolved_authority():
+    require(_RESOLVED_AUTHORITY is not None, 'STEP7_AUTHORITY_REQUIRED')
+    return _RESOLVED_AUTHORITY
+
+
+def __getattr__(name):
+    # The unchanged frozen realtime validator consumes this legacy seam.
+    # Resolve it from the selected authority each time; it is not a fallback
+    # Production constant or an independently configurable manifest path.
+    if name == 'MANIFEST_PATH':
+        return resolved_authority().public_manifest.path
+    raise AttributeError(name)
+
+
+def approved_ca(pem, expected_sha):
     # Full match rules out bundles, PEM preambles and ignored trailing input.
     require(isinstance(pem, str) and re.fullmatch(
         r'\s*-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n\t ]+\r?\n-----END CERTIFICATE-----\s*',
@@ -211,7 +299,7 @@ def approved_ca(pem, expected_sha=None):
         compact = re.sub(r'[\r\n\t ]', '', payload)
         der = base64.b64decode(compact, validate=True)
         require(base64.b64encode(der).decode('ascii') == compact, 'CA_BASE64')
-        require(hashlib.sha256(der).hexdigest() == (CA_SHA if expected_sha is None else expected_sha), 'CA_FINGERPRINT')
+        require(hashlib.sha256(der).hexdigest() == expected_sha, 'CA_FINGERPRINT')
         # DER cadata loads precisely this certificate and no default trust roots.
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.load_verify_locations(cadata=der)
@@ -229,9 +317,6 @@ def approved_ca(pem, expected_sha=None):
 USER_NAMESPACE = """n.nspname NOT IN ('pg_catalog','information_schema','pg_toast')
     AND n.nspname !~ '^pg_(temp|toast_temp)_[0-9]+$'"""
 
-
-MANIFEST_PATH = 'services/api/infrastructure/step7_public_compat_manifest.json'
-MANIFEST_SHA = '60efef97d11e85a0be679a32f5aa3163f35017f4bebf8d6120bdb183731734e0'
 
 # A deliberately closed data schema; optional SQL NULL is distinct from empty arrays.
 _TYPE = {'schema':'str','name':'str'}
@@ -391,6 +476,18 @@ def parse_manifest(content):
     def invalid_constant(value):
         raise Stop('MANIFEST_NONFINITE')
     try:
+        authority = resolved_authority()
+        approved_path = ROOT / authority.public_manifest.path
+        require(approved_path.is_file() and not approved_path.is_symlink(), 'MANIFEST_PATH')
+        approved_bytes = approved_path.read_bytes()
+        require(hashlib.sha256(approved_bytes).hexdigest() ==
+                authority.public_manifest.digest, 'MANIFEST_HASH')
+        cache_key=(authority.public_manifest.path,authority.public_manifest.digest)
+        baseline=_AUTHORITY_MANIFEST_CACHE.get(cache_key)
+        if baseline is None:
+            baseline = json.loads(approved_bytes.decode('utf-8'), object_pairs_hook=pairs,
+                                  parse_constant=invalid_constant)
+            _AUTHORITY_MANIFEST_CACHE[cache_key]=baseline
         require(type(content) is bytes and len(content)<1000000,'MANIFEST_SIZE')
         data=json.loads(content.decode('utf-8'),object_pairs_hook=pairs,
                         parse_constant=invalid_constant)
@@ -411,8 +508,7 @@ def parse_manifest(content):
         require(data['manifest_schema']=='jous.step7.public-compatibility'
                 and type(data['manifest_version']) is int and data['manifest_version']==2,
                 'MANIFEST_VERSION')
-        require(data['reviewed_extension_versions']==
-                {'pgcrypto':'1.3','uuid-ossp':'1.1','pg_stat_statements':'1.11'},
+        require(data['reviewed_extension_versions']==baseline['reviewed_extension_versions'],
                 'MANIFEST_EXTENSIONS')
         require(data_shape(data['relations'],[_RELATION]),'MANIFEST_RELATION_SCHEMA')
         require(type(data['routines']) is list,'MANIFEST_ROUTINE_SCHEMA')
@@ -439,40 +535,28 @@ def parse_manifest(content):
                     and re.fullmatch('[0-9a-f]{64}',entry['source_sha256']) and
                     entry['fingerprint_algorithm']=='SHA256_UTF8_PROSRC_EXACT','MANIFEST_FINGERPRINT')
         require(data_shape(data['rls_auto_enable'],_SPECIAL),'MANIFEST_SPECIAL_SCHEMA')
-        require(len(data['relations'])==2 and len(data['routines'])==96,'MANIFEST_COUNTS')
+        expected_routines=baseline['routines']; expected_relations=baseline['relations']
+        require(len(data['relations'])==len(expected_relations) and
+                len(data['routines'])==len(expected_routines),'MANIFEST_COUNTS')
         ids=[routine_identity(e) for e in data['routines']]
-        require(len(set(ids))==96,'MANIFEST_IDENTITIES')
-        counts={schema:sum(e['schema']==schema for e in data['routines'])
-                for schema in ('auth','extensions','graphql_public','public','realtime','storage')}
-        require(counts==dict(auth=4,extensions=54,graphql_public=1,public=1,realtime=17,storage=19)
-                and sum(e['language']=='c' for e in data['routines'])==48,'MANIFEST_COUNTS')
+        require(len(set(ids))==len(expected_routines) and
+                set(ids)=={routine_identity(e) for e in expected_routines},'MANIFEST_IDENTITIES')
+        require(sum(e['language']=='c' for e in data['routines'])==
+                sum(e['language']=='c' for e in expected_routines),'MANIFEST_COUNTS')
         require({(e['schema'],e['name']) for e in data['relations']}==
-                {('extensions','pg_stat_statements'),('extensions','pg_stat_statements_info')},
-                'MANIFEST_RELATIONS')
+                {(e['schema'],e['name']) for e in expected_relations},'MANIFEST_RELATIONS')
         for entry in data['relations']:
-            require(entry['object_type']=='v' and entry['owner']=='postgres'
-                and entry['public_acl']==[dict(grantor='postgres',grantee='PUBLIC',
-                    privilege='SELECT',grant_option=False)]
-                and entry['extension_membership']==dict(name='pg_stat_statements',version='1.11')
-                and entry['schema_usage']==dict(jous_runtime=False,jous_security_reader=False)
-,
-                'MANIFEST_RELATION_CONTRACT')
+            expected = next(e for e in expected_relations
+                            if (e['schema'],e['name'])==(entry['schema'],entry['name']))
+            require(entry==expected, 'MANIFEST_RELATION_CONTRACT')
         special=data['rls_auto_enable']
         callback=next(e for e in data['routines'] if e['schema']=='public' and e['name']=='rls_auto_enable')
-        require(special==dict(schema='public',name='rls_auto_enable',identity_input_types=[],
-                source_sha256='2782e98b348aca7d6f6f73c420fd78d2e094957dd7a52b0483d4c34f29d2a7a1',
-                bindings=[dict(name='ensure_rls',event='ddl_command_end',enabled='O',
-                    tags=['CREATE TABLE','CREATE TABLE AS','SELECT INTO'],owner='postgres')])
-                and callback['source_sha256']==special['source_sha256']
-                and callback['return_type']==dict(schema='pg_catalog',name='event_trigger')
-                and callback['language']=='plpgsql' and callback['owner']=='postgres'
-                and callback['security_definer'] is True and callback['proconfig']==['search_path=pg_catalog']
-                and callback['extension_membership'] is None
-                and callback['execution_context']=='event_trigger'
-                and not callback['identity_input_types']
-                and [routine_identity(e) for e in data['routines'] if e['security_definer']]==
+        expected_callback=next(e for e in baseline['routines']
+                               if e['schema']=='public' and e['name']=='rls_auto_enable')
+        require(special==baseline['rls_auto_enable'] and callback==expected_callback and
+                [routine_identity(e) for e in data['routines'] if e['security_definer']]==
                     [routine_identity(callback)],'MANIFEST_EVENT_CALLBACK')
-        validate_structural_manifest(data)
+        validate_structural_manifest(data, baseline)
         return data
     except Stop:
         raise
@@ -588,33 +672,36 @@ def validate_catalog_domains(data):
                     for k in ('objsubid','refobjsubid')),'MANIFEST_SUBOBJECT_DOMAIN')
 
 
-def validate_structural_manifest(data):
+def validate_structural_manifest(data, baseline=None):
     for key,schema in (('target_contract',_TARGET),('view_structures',[_VIEW_STRUCTURE]),
         ('default_structures',[_DEFAULT_STRUCTURE]),('referent_bindings',_REFERENTS),
         ('dependency_contract',_DEPENDENCIES)):
         require(data_shape(data[key],schema),'MANIFEST_STRUCTURAL_SCHEMA')
     validate_catalog_domains(data)
-    required = {
-        'types': {16,17,20,23,25,26,701,1009,1184,1700,2249,2278,2280,2281,2950,2951,3802,16409,16426,17326},
-        'functions': {141,13616,13617,13618,16406,16423,16665,17327,17346,17367,17368,17591,17592,17594,17596,17598,17599},
-        'namespaces': {11,16392,16546,16559,16567},'languages': {13619},
-        'language_names': {12,13,14,13619},'extensions': {13615,16393},
-        'operators': {514},'collations': {100},'relations': {16407,16424,17324}}
+    if baseline is None:
+        authority = resolved_authority()
+        path = ROOT / authority.public_manifest.path
+        require(path.is_file() and not path.is_symlink(), 'MANIFEST_PATH')
+        raw = path.read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == authority.public_manifest.digest,
+                'MANIFEST_HASH')
+        baseline = json.loads(raw)
+    required = {kind:{structural_key(kind,e) for e in entries}
+                for kind,entries in baseline['referent_bindings'].items()}
     refs=data['referent_bindings']
     for kind,entries in refs.items():
         keys=[structural_key(kind,e) for e in entries]
         require(len(keys)==len(set(keys)),'MANIFEST_STRUCTURAL_DUPLICATE')
-        require((len(keys)==55 if kind=='columns' else set(keys)==required[kind]),
+        require((len(keys)==len(required[kind]) if kind=='columns' else set(keys)==required[kind]),
                 'MANIFEST_REFERENTS')
-    require(data['target_contract']==dict(project_ref=PROJECT,server_version='17.11',
-        server_version_num=170011,database=dict(oid=5,datname='postgres',encoding=6,
-        datlocprovider='i',datcollate='en_US.UTF-8',datctype='en_US.UTF-8',datlocale='en-US',
-        daticurules=None,datcollversion='153.121')),'MANIFEST_TARGET')
+    require(data['target_contract']==baseline['target_contract'],'MANIFEST_TARGET')
     require({(e['oid'],e['ev_class']) for e in data['view_structures']}==
-        {(16410,16407),(16427,16424)} and len(data['view_structures'])==2,'MANIFEST_VIEW_ROOTS')
+        {(e['oid'],e['ev_class']) for e in baseline['view_structures']} and
+        len(data['view_structures'])==len(baseline['view_structures']),'MANIFEST_VIEW_ROOTS')
     defaults=data['default_structures']
-    require(len(defaults)==11 and {e['routine_oid'] for e in defaults}==
-        required['functions']-{141,13616,13617,13618,16406,16423},'MANIFEST_DEFAULT_ROOTS')
+    expected_defaults={e['routine_oid'] for e in baseline['default_structures']}
+    require(len(defaults)==len(expected_defaults) and
+        {e['routine_oid'] for e in defaults}==expected_defaults,'MANIFEST_DEFAULT_ROOTS')
     for entry in data['view_structures']:
         for key in ('ev_action','ev_qual'):
             require(hashlib.sha256(entry[key].encode('utf-8')).hexdigest()==entry[key+'_sha256'],
@@ -628,15 +715,15 @@ def validate_structural_manifest(data):
     dep=data['dependency_contract']
     roots=[(e['classid'],e['objid']) for e in dep['roots']]
     edges=[tuple(e[k] for k in sorted(e)) for e in dep['edges']]
-    require(len(roots)==len(set(roots)) and len(edges)==len(set(edges))==47,
+    expected_edges=[tuple(e[k] for k in sorted(e)) for e in baseline['dependency_contract']['edges']]
+    require(len(roots)==len(set(roots)) and len(edges)==len(set(edges))==len(expected_edges),
         'MANIFEST_DEPENDENCIES')
     require(all((e['classid'],e['objid']) in roots for e in dep['edges']),
         'MANIFEST_DEPENDENCY_ROOT')
-    classes={'types':1247,'functions':1255,'relations':1259,'languages':2612,
-             'operators':2617,'collations':3456}
-    required_roots={(classes[kind],e['oid']) for kind in classes for e in refs[kind]}
-    required_roots.update((2618,e['oid']) for e in data['view_structures'])
-    require(set(roots)==required_roots,'MANIFEST_DEPENDENCY_ROOTS')
+    expected_roots=[(e['classid'],e['objid']) for e in baseline['dependency_contract']['roots']]
+    require(set(roots)==set(expected_roots),'MANIFEST_DEPENDENCY_ROOTS')
+    require(data['dependency_contract']==baseline['dependency_contract'],
+            'MANIFEST_DEPENDENCIES')
 
 
 
@@ -694,12 +781,17 @@ def verify_structural_contract(c, manifest):
 def load_public_manifest():
     # Compact UTF-8/no literal newlines survives Git autocrlf without accepting
     # alternative bytes. Any byte drift stops, unlike Python checkout source.
-    path=ROOT/MANIFEST_PATH
+    authority = resolved_authority()
+    path=ROOT/authority.public_manifest.path
     require(path.is_file() and not path.is_symlink(),'MANIFEST_PATH')
     content=path.read_bytes()
-    require(hashlib.sha256(content).hexdigest()==MANIFEST_SHA,'MANIFEST_HASH')
-    amended = execution_contract().apply_m1(execution_contract().parse(content))
-    return parse_manifest(execution_contract().canonical(amended))
+    require(hashlib.sha256(content).hexdigest()==authority.public_manifest.digest,'MANIFEST_HASH')
+    amended = execution_contract().apply_m1(execution_contract().parse(content), authority)
+    parsed = parse_manifest(execution_contract().canonical(amended))
+    require(parsed['target_contract']['project_ref'] == _RESOLVED_TARGET_CONTRACT.project_ref and
+            parsed['target_contract']['database']['datname'] == _RESOLVED_TARGET_CONTRACT.database,
+            'MANIFEST_TARGET_BINDING')
+    return parsed
 
 
 def _compare_public_inventory(actual, manifest):
@@ -739,13 +831,14 @@ def _compare_public_inventory(actual, manifest):
 
 def public_contract():
     # Recheck bytes on every verification; no mutable live-state learning/cache.
+    authority = resolved_authority()
     supplement = authorize_contract()
     supplement.load_amendment()  # Exact SHA before parsing/using supplement.
-    execution_contract().load_final_contract()  # Mandatory policy/referent gate.
     base = load_public_manifest()
+    execution_contract().load_final_contract(authority)  # Mandatory policy/referent gate.
     base['routines'].append(supplement.routine_entry())
-    require(len(base['routines']) == 97 and len({routine_identity(x) for x in
-            base['routines']}) == 97, 'COMPOSED_PUBLIC_IDENTITIES')
+    identities={routine_identity(x) for x in base['routines']}
+    require(len(base['routines']) == len(identities), 'COMPOSED_PUBLIC_IDENTITIES')
     return base
 
 
@@ -769,12 +862,19 @@ def final_gate(operation, *args):
 
 
 def authorize_contract():
-    return verified_module('step7_authorize_contract',
-        ROOT/'services/api/infrastructure/step7_realtime_authorize_amendment.py')
+    authority = resolved_authority()
+    reference = authority.realtime_validator
+    module = verified_module('step7_authorize_contract', ROOT/reference.path)
+    expected_evidence = ROOT/authority.realtime_evidence.path
+    require(module.PATH.resolve() == expected_evidence.resolve() and
+            module.SHA256 == authority.realtime_evidence.digest and
+            module.BASE_SHA256 == authority.public_manifest.digest,
+            'REALTIME_AUTHORITY_MISMATCH')
+    return module
 
 
 def verify_public_compatibility(c):
-    # The only production approval gate: live supplement AND exact 97 inventory.
+    # The selected authority's live supplement and exact public inventory gate.
     return _compare_public_inventory(public_inventory(c), public_contract())
 
 def public_inventory(c):
@@ -842,21 +942,22 @@ def collect_public_inventory(c):
     return {'relations': relations, 'routines': routines, 'bindings': bindings}
 
 
-def connection_gate(secret, ca_path, target_contract=None, manifest_sha256=None):
-    # Production defaults to the immutable existing identity. A non-production
-    # contract must be explicitly supplied after repository attestation.
-    project = PROJECT if target_contract is None else target_contract.project_ref
-    host = 'aws-0-ca-central-1.pooler.supabase.com' if target_contract is None else target_contract.host
-    port = 5432 if target_contract is None else target_contract.port
-    database = 'postgres' if target_contract is None else target_contract.database
-    admin_role = 'postgres' if target_contract is None else target_contract.migration_role
-    ca_sha = CA_SHA if target_contract is None else target_contract.ca_sha256
+def connection_gate(secret, ca_path):
+    target_contract = _RESOLVED_TARGET_CONTRACT
+    authority = resolved_authority()
     try:
-        if target_contract is not None:
-            target_contract.validate()
-            require(target_contract.step7_manifest_sha256 ==
-                    (MANIFEST_SHA if manifest_sha256 is None else manifest_sha256),
-                    'TARGET_MANIFEST_IDENTITY')
+        require(target_contract is not None, 'TARGET_CONTRACT_REQUIRED')
+        target_contract.validate()
+        require(target_contract.environment == authority.environment and
+                target_contract.canonical_sha256() == authority.target_contract_sha256 and
+                target_contract.step7_manifest_sha256 == authority.public_manifest.digest,
+                'TARGET_MANIFEST_IDENTITY')
+        project = target_contract.project_ref
+        host = target_contract.host
+        port = target_contract.port
+        database = target_contract.database
+        admin_role = target_contract.migration_role
+        ca_sha = target_contract.ca_sha256
         raw = urlsplit(secret)
         url = make_url(secret).set(drivername='postgresql+asyncpg')
         require(raw.scheme in ('postgres', 'postgresql') and not raw.query and not raw.fragment
@@ -878,10 +979,12 @@ def connection_gate(secret, ca_path, target_contract=None, manifest_sha256=None)
 
 def migration_contract():
     """Read the SHA-gated migration; capture operations without executing SQL."""
-    path = ROOT / MIGRATION_PATH
+    authority = resolved_authority()
+    reference = authority.migration_0002_git_blob
+    path = ROOT / reference.path
     content = path.read_bytes().replace(b'\r\n', b'\n')
     blob = hashlib.sha1(b'blob ' + str(len(content)).encode() + b'\0' + content).hexdigest()
-    require(blob == MIGRATION_BLOB, 'MIGRATION_IDENTITY')
+    require(blob == reference.digest and reference.algorithm == 'git-blob-sha1', 'MIGRATION_IDENTITY')
     module = verified_module('step7_reviewed_contract', path)
     statements = []
     class Capture:
@@ -1012,6 +1115,9 @@ def table_state(c):
 
 
 def revision(c, expected):
+    authority = resolved_authority()
+    require(expected in (authority.migration_checkpoint, authority.migration_target),
+            'MIGRATION_CHECKPOINT_AUTHORITY')
     require(rows(c, 'SELECT version_num FROM public.alembic_version') ==
             [{'version_num': expected}], 'REVISION')
 
@@ -1035,7 +1141,7 @@ def preflight(c):
             is True, 'RUNNER_LOCK')
     role_gate(c)
     privilege_boundary(c)
-    revision(c, '0001_identity_project')
+    revision(c, resolved_authority().migration_checkpoint)
     tables = table_state(c)
     require(all(r['owner'] == 'postgres' and r['relrowsecurity'] is True
                 and r['relforcerowsecurity'] is False for r in tables), 'TABLE_SECURITY_BASELINE')
@@ -1046,7 +1152,7 @@ def preflight(c):
     verify_grants(c, migrated=False)
     verify_ownership(c, migrated=False)
     final = execution_contract()
-    contract = final_gate(final.load_final_contract)
+    contract = final_gate(final.load_final_contract, resolved_authority())
     frozen = final_gate(final.freeze_pre_migration_bindings, c, contract, rows)
     return {'identity': identity, 'tables': tables, 'memberships': baseline,
             'final_contract': contract, 'existing_bindings': frozen,
@@ -1328,7 +1434,7 @@ def verify_helpers(c, statements, ids):
 
 
 def verify_security(c, baseline):
-    revision(c,'0002_runtime_rls')
+    revision(c,resolved_authority().migration_target)
     ids = role_gate(c)
     privilege_boundary(c)
     state = table_state(c)
@@ -1372,7 +1478,7 @@ def alembic_upgrade(c):
         return verified_module(module_id, path)
     pyfiles.load_module_py = source_only
     try:
-        command.upgrade(config,'0002_runtime_rls')
+        command.upgrade(config,resolved_authority().migration_target)
     finally:
         pyfiles.load_module_py = original
     require(c.in_transaction() and c.get_transaction() is transaction and transaction.is_active,
@@ -1485,26 +1591,23 @@ def main(argv=None):
         _APPROVED_SHA = args.approved_execution_sha
         environment = os.environ.get('JOUS_ENVIRONMENT')
         require(environment in ('production', 'development'), 'TARGET_ENVIRONMENT_REQUIRED')
-        target_module = verified_module(
-            'step7_database_target', ROOT/'services/api/src/jous_api/database_target.py')
-        try:
-            target_contract = target_module.approved_target(
-                environment, os.environ.get('JOUS_DATABASE_TARGET_CONTRACT'))
-        except Exception:
-            raise Stop('TARGET_CONTRACT_REJECTED') from None
-        # The Step 7 policy amendments and catalog manifest currently attest
-        # only Production. Never reinterpret them as a Development baseline.
-        require(environment == 'production' and
-                target_contract.step7_manifest_sha256 == MANIFEST_SHA,
-                'STEP7_TARGET_MANIFEST_NOT_APPROVED')
+        target_contract, authority = resolve_execution_authority(
+            environment, os.environ.get('JOUS_DATABASE_TARGET_CONTRACT'))
+        global _RESOLVED_AUTHORITY, _RESOLVED_TARGET_CONTRACT
+        _RESOLVED_AUTHORITY, _RESOLVED_TARGET_CONTRACT = authority, target_contract
+        require(authority.confirmation_flag == '--confirm-managed-mutation' and
+                authority.managed_operation_id ==
+                f'jous.step7.atomic.{authority.migration_target}.v1' and
+                authority.external_execution_sha_required is True and
+                bool(args.approved_execution_sha), 'MANAGED_OPERATION_AUTHORITY')
         public_contract()
-        final_gate(execution_contract().load_final_contract)
+        final_gate(execution_contract().load_final_contract, authority)
         load_dependencies()
         cached_jous_gate()
         require(args.ca_file is not None, 'CA_REQUIRED')
         secret = os.environ.get('JOUS_MIGRATION_DATABASE_URL')
         require(bool(secret), 'MIGRATION_CREDENTIAL_REQUIRED')
-        url, context = connection_gate(secret,args.ca_file,target_contract,MANIFEST_SHA)
+        url, context = connection_gate(secret,args.ca_file)
         engine = create_async_engine(url,poolclass=NullPool,echo=False,hide_parameters=True,
             connect_args={'ssl':context,'timeout':10,'command_timeout':30})
         result = asyncio.run(execute(engine))

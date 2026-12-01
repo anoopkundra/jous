@@ -88,9 +88,9 @@ class ConsolidatedTests(unittest.TestCase):
             engine.assert_not_called()
 
     def test_original_manifest_unchanged(self):
-        content=(ROOT/runner.MANIFEST_PATH).read_bytes()
+        content=(ROOT/fixture.PRODUCTION_AUTHORITY.public_manifest.path).read_bytes()
         self.assertEqual(len(content),316705)
-        self.assertEqual(hashlib.sha256(content).hexdigest(),runner.MANIFEST_SHA)
+        self.assertEqual(hashlib.sha256(content).hexdigest(),fixture.PRODUCTION_AUTHORITY.public_manifest.digest)
 
     def test_numeric_helpers_and_owned_oid_exception(self):
         c=fixture.Catalog();c.migrated=True
@@ -131,15 +131,15 @@ class ConsolidatedTests(unittest.TestCase):
                 catalog.verify_policy_records(data,data)
 
     def test_changed_migration_pin(self):
-        content=(ROOT/runner.MIGRATION_PATH).read_bytes().replace(b'\r\n',b'\n')
+        content=(ROOT/fixture.PRODUCTION_AUTHORITY.migration_0002_git_blob.path).read_bytes().replace(b'\r\n',b'\n')
         actual=hashlib.sha1(b'blob '+str(len(content)).encode()+b'\0'+content).hexdigest()
-        self.assertEqual(actual,runner.MIGRATION_BLOB)
+        self.assertEqual(actual,fixture.PRODUCTION_AUTHORITY.migration_0002_git_blob.digest)
         self.assertNotEqual(actual,'0e2cf9e7cefcb40110359eded43e48a3e74f67d7')
 
     def test_production_no_formatter_or_deparser_path(self):
         import ast
         forbidden=('oidvectortypes','regtype','regclass','pg_policies','pg_get_expr','pg_get_viewdef',"NOT LIKE 'pg_%'")
-        for name in ('services/api/infrastructure/apply_step7_atomic.py',runner.MIGRATION_PATH,
+        for name in ('services/api/infrastructure/apply_step7_atomic.py',fixture.PRODUCTION_AUTHORITY.migration_0002_git_blob.path,
                      'services/api/src/jous_api/database.py','services/api/src/jous_api/step7_catalog.py',
                      'tests/validate_managed_runtime_security.py'):
             content=(ROOT/name).read_text()

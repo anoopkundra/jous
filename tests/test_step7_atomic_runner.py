@@ -3,9 +3,12 @@ import asyncio
 from step7_catalog_observations import observations as builtin_observations
 from contextlib import redirect_stdout
 import copy
+from dataclasses import replace
 import importlib.util
 import io
 import hashlib
+import inspect
+import json
 from datetime import datetime, timedelta, timezone
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -26,6 +29,8 @@ from sqlalchemy.engine import Engine, URL
 from sqlalchemy.engine.default import DefaultDialect
 from sqlalchemy.pool import QueuePool
 from alembic.runtime.migration import MigrationContext
+from jous_api.database_target import PRODUCTION_TARGET
+from jous_api.step7_execution_authority import PRODUCTION_AUTHORITY
 
 ROOT = Path(__file__).resolve().parents[1]
 PATH = ROOT/'services/api/infrastructure/apply_step7_atomic.py'
@@ -33,6 +38,8 @@ spec = importlib.util.spec_from_file_location('step7_operator', PATH)
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 runner.load_dependencies()
+runner._RESOLVED_AUTHORITY = PRODUCTION_AUTHORITY
+runner._RESOLVED_TARGET_CONTRACT = PRODUCTION_TARGET
 # Tests intentionally use a non-isolated process; production mutation requires -I.
 runner._VERIFIED_SOURCES = {p.relative_to(ROOT).as_posix(): p.read_bytes().replace(b'\r\n',b'\n')
     for directory in ('services/api/src/jous_api','services/api/migrations')
@@ -53,7 +60,7 @@ from functools import lru_cache
 
 @lru_cache(maxsize=2)
 def final_material(migrated=False):
-    f=runner.execution_contract();contract=f.load_final_contract();d=f._read(contract,f.ApprovedFinalContract)
+    f=runner.execution_contract();contract=f.load_final_contract(PRODUCTION_AUTHORITY);d=f._read(contract,f.ApprovedFinalContract)
     tables=[];columns=[];actual_builtins=builtin_observations()
     for index,e in enumerate(d['relations']):
         table=dict({k:v for k,v in e.items() if k!='columns'},oid=200+index,
@@ -80,7 +87,7 @@ def final_material(migrated=False):
 
 
 def synthetic_policies(module):
-    f=runner.execution_contract();contract=f.load_final_contract()
+    f=runner.execution_contract();contract=f.load_final_contract(PRODUCTION_AUTHORITY)
     material=final_material(False)
     query=lambda c,sql,params=None:copy.deepcopy(material[sql])
     existing=f.freeze_pre_migration_bindings(None,contract,query)
@@ -94,7 +101,8 @@ runner.catalog_contract = lambda: _CATALOG_MODULE
 PIPELINE = runner.pipeline
 APPROVED_SHA = '1'*40
 SECRET = 'password-token-DO-NOT-PRINT'
-URL_TEXT = f'postgresql://postgres.{runner.PROJECT}:{SECRET}@aws-0-ca-central-1.pooler.supabase.com:5432/postgres'
+URL_TEXT = (f'postgresql://postgres.{PRODUCTION_TARGET.project_ref}:{SECRET}@'
+            f'{PRODUCTION_TARGET.host}:{PRODUCTION_TARGET.port}/{PRODUCTION_TARGET.database}')
 
 
 def certificate(name):
@@ -107,6 +115,12 @@ def certificate(name):
         .not_valid_after(now+timedelta(days=1)).add_extension(x509.BasicConstraints(ca=True,path_length=None),critical=True)
         .sign(key,hashes.SHA256()))
     return cert.public_bytes(serialization.Encoding.PEM).decode(),cert.public_bytes(serialization.Encoding.DER)
+
+
+def authority_for_test_ca(der):
+    target=replace(PRODUCTION_TARGET,ca_sha256=hashlib.sha256(der).hexdigest())
+    authority=replace(PRODUCTION_AUTHORITY,target_contract_sha256=target.canonical_sha256())
+    return target,authority
 
 
 class Result:
@@ -440,12 +454,12 @@ class PublicCompatibilityTests(unittest.TestCase):
         self.assertFalse(any('EXPLAIN' in s or 'PREPARE' in s for s in self.c.events))
 
     def test_pinned_manifest_bytes_and_counts(self):
-        b=(ROOT/runner.MANIFEST_PATH).read_bytes()
-        self.assertEqual(hashlib.sha256(b).hexdigest(),runner.MANIFEST_SHA)
+        b=(ROOT/PRODUCTION_AUTHORITY.public_manifest.path).read_bytes()
+        self.assertEqual(hashlib.sha256(b).hexdigest(),PRODUCTION_AUTHORITY.public_manifest.digest)
         with self.assertRaisesRegex(runner.Stop,'MANIFEST_STRUCTURAL_SCHEMA'): runner.parse_manifest(b)
 
     def test_manifest_hash_mutation(self):
-        with patch.object(Path,'read_bytes',return_value=(ROOT/runner.MANIFEST_PATH).read_bytes()+b' '):
+        with patch.object(Path,'read_bytes',return_value=(ROOT/PRODUCTION_AUTHORITY.public_manifest.path).read_bytes()+b' '):
             with self.assertRaisesRegex(runner.Stop,'MANIFEST_HASH'):runner.load_public_manifest()
 
     def test_manifest_closed_schema(self):
@@ -464,15 +478,15 @@ class PublicCompatibilityTests(unittest.TestCase):
                 runner.parse_manifest(json.dumps(m).encode())
 
     def test_manifest_duplicate_keys_and_nonfinite(self):
-        b=(ROOT/runner.MANIFEST_PATH).read_bytes()
+        b=(ROOT/PRODUCTION_AUTHORITY.public_manifest.path).read_bytes()
         for malformed in (b.replace(b'"manifest_version":2',b'"manifest_version":1,"manifest_version":1'),
                           b.replace(b'"manifest_version":2',b'"manifest_version":NaN'),
                           b.replace(b'"manifest_version":2',b'"manifest_version":Infinity')):
             with self.subTest(value=malformed[:15]),self.assertRaises(runner.Stop):runner.parse_manifest(malformed)
 
     def test_manifest_path_fixed_and_git_attested(self):
-        self.assertIn(runner.MANIFEST_PATH,runner.IDENTITY_PATHS)
-        self.assertEqual(runner.MANIFEST_PATH,'services/api/infrastructure/step7_public_compat_manifest.json')
+        self.assertIn(PRODUCTION_AUTHORITY.public_manifest.path,runner.IDENTITY_PATHS)
+        self.assertEqual(PRODUCTION_AUTHORITY.public_manifest.path,'services/api/infrastructure/step7_public_compat_manifest.json')
         with tempfile.TemporaryDirectory() as directory,patch.object(runner,'ROOT',Path(directory)):
             with self.assertRaisesRegex(runner.Stop,'MANIFEST_PATH'):runner.load_public_manifest()
 
@@ -934,7 +948,7 @@ class LocalGates(unittest.TestCase):
                 value=(head or APPROVED_SHA) if args[2]=='HEAD' else (origin or APPROVED_SHA)
             elif command=='status': value=dirty
             elif command=='ls-tree':
-                value='\n'.join('100644 blob '+('0'*40 if migration_drift and name==runner.MIGRATION_PATH else blob)
+                value='\n'.join('100644 blob '+('0'*40 if migration_drift and name==PRODUCTION_AUTHORITY.migration_0002_git_blob.path else blob)
                     +'\t'+name for name,(blob,data) in files.items())
             elif command=='cat-file':
                 value=next((data for blob,data in files.values() if blob==args[3]),b'migration drift')
@@ -963,9 +977,9 @@ class LocalGates(unittest.TestCase):
         original=Path.read_bytes
         def read(path):
             value=original(path)
-            return value+b'\n# unreviewed drift\n' if path==ROOT/runner.MIGRATION_PATH else value
+            return value+b'\n# unreviewed drift\n' if path==ROOT/PRODUCTION_AUTHORITY.migration_0002_git_blob.path else value
         with patch.object(Path,'read_bytes',read), self.assertRaisesRegex(runner.Stop,'MIGRATION_IDENTITY'):
-            runner.repository_gate(APPROVED_SHA,self.repo())
+            runner.migration_contract()
 
     def test_ignored_security_source_file_rejected(self):
         run=self.repo()
@@ -992,7 +1006,7 @@ class LocalGates(unittest.TestCase):
                 runner.connection_gate(URL_TEXT,'unused')
 
     def test_target_routing_and_project_adversaries(self):
-        variants=[URL_TEXT.replace(runner.PROJECT,'other'),URL_TEXT.replace(':5432/',':6543/'),
+        variants=[URL_TEXT.replace(PRODUCTION_TARGET.project_ref,'other'),URL_TEXT.replace(':5432/',':6543/'),
             URL_TEXT.replace('/postgres','/other'),URL_TEXT+'#fragment']
         variants += [URL_TEXT+'?'+q for q in ('host=evil','user=evil','database=evil','dbname=evil',
             'port=1','dsn=evil','host=a&host=b','%68ost=evil','HOST=evil','host=')]
@@ -1002,7 +1016,10 @@ class LocalGates(unittest.TestCase):
 
     def test_verified_tls_and_effective_arguments(self):
         pem,der=certificate('approved fixture')
-        with patch.object(runner.Path,'read_text',return_value=pem), patch.object(runner,'CA_SHA',hashlib.sha256(der).hexdigest()):
+        target,authority=authority_for_test_ca(der)
+        with patch.object(runner.Path,'read_text',return_value=pem), \
+             patch.object(runner,'_RESOLVED_TARGET_CONTRACT',target), \
+             patch.object(runner,'_RESOLVED_AUTHORITY',authority):
             url,ctx=runner.connection_gate(URL_TEXT,'unused')
         self.assertEqual(url.database,'postgres'); self.assertTrue(ctx.check_hostname)
         self.assertEqual(ctx.verify_mode,ssl.CERT_REQUIRED)
@@ -1010,7 +1027,9 @@ class LocalGates(unittest.TestCase):
 
     def test_single_ca_rejects_bundle_and_external_material(self):
         pem,der=certificate('approved fixture'); other,_=certificate('unrelated fixture')
-        with patch.object(runner,'CA_SHA',hashlib.sha256(der).hexdigest()):
+        target,authority=authority_for_test_ca(der)
+        with patch.object(runner,'_RESOLVED_TARGET_CONTRACT',target), \
+             patch.object(runner,'_RESOLVED_AUTHORITY',authority):
             for value in (pem+other,other+pem,pem+'trailing','leading'+pem,'',other):
                 with self.subTest(case=value[:30]), patch.object(runner.Path,'read_text',return_value=value), self.assertRaises(runner.Stop):
                     runner.connection_gate(URL_TEXT,'unused')
@@ -1021,6 +1040,61 @@ class LocalGates(unittest.TestCase):
                 patch.object(runner,'create_async_engine') as engine):
             self.assertEqual(runner.main(['--confirm-managed-mutation','--approved-execution-sha',APPROVED_SHA,'--ca-file','unused']),1)
             engine.assert_not_called(); self.assertIn('MIGRATION_CREDENTIAL_REQUIRED',output.getvalue())
+
+    def test_development_authority_absence_fails_before_credential_lookup(self):
+        dev=replace(PRODUCTION_TARGET,environment='development',
+            project_ref='devproject1234567890',host='aws-0-dev.pooler.supabase.com',
+            ca_sha256='1'*64,step7_manifest_sha256='2'*64)
+        configured=json.dumps(dev.__dict__,sort_keys=True,separators=(',',':'))
+        original=runner.os.environ.get
+        def guarded_get(name,*args):
+            if name=='JOUS_MIGRATION_DATABASE_URL':
+                raise AssertionError('credential lookup before authority resolution')
+            if name=='JOUS_ENVIRONMENT': return 'development'
+            if name=='JOUS_DATABASE_TARGET_CONTRACT': return configured
+            return original(name,*args)
+        with (patch.object(runner,'repository_gate'),patch.object(runner.os.environ,'get',guarded_get),
+              patch.object(runner,'create_async_engine') as engine,redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(runner.main(['--confirm-managed-mutation','--approved-execution-sha',
+                APPROVED_SHA,'--ca-file','unused']),1)
+            engine.assert_not_called()
+        self.assertIn('NO_APPROVED_DEVELOPMENT_STEP7_AUTHORITY',output.getvalue())
+
+    def test_authority_consumers_have_no_caller_override_parameters(self):
+        self.assertEqual(tuple(inspect.signature(runner.connection_gate).parameters),('secret','ca_path'))
+        self.assertEqual(tuple(inspect.signature(runner.load_public_manifest).parameters),())
+        self.assertEqual(tuple(inspect.signature(runner.public_contract).parameters),())
+        self.assertEqual(tuple(inspect.signature(runner.authorize_contract).parameters),())
+        contract=runner.execution_contract()
+        with self.assertRaises(contract.ContractRejected):
+            contract.load_final_contract(object())
+
+    def test_runner_selects_closed_authority_before_credential_access(self):
+        runner_source=PATH.read_text(encoding='utf-8')
+        source=runner_source[runner_source.index('def main(argv=None):'):]
+        self.assertLess(source.index('resolve_execution_authority'),
+                        source.index("JOUS_MIGRATION_DATABASE_URL"))
+        self.assertNotIn("environment == 'production'",source)
+        self.assertIn('authority.confirmation_flag',source)
+        self.assertIn('authority.managed_operation_id',source)
+        self.assertIn('authority.external_execution_sha_required',source)
+        self.assertIn('resolved_authority().migration_target',
+                      inspect.getsource(runner.alembic_upgrade))
+        self.assertIn('resolved_authority().migration_checkpoint',
+                      inspect.getsource(runner.preflight))
+        for retired in ('MANIFEST_SHA =','PROJECT =','CA_SHA =','MIGRATION_BLOB ='):
+            with self.subTest(retired=retired): self.assertNotIn(retired,runner_source)
+
+    def test_resolved_authority_references_are_rechecked(self):
+        self.assertTrue(runner.verify_authority_artifacts(PRODUCTION_AUTHORITY))
+        reference=PRODUCTION_AUTHORITY.catalog_authority
+        original=Path.read_bytes
+        def altered(path):
+            value=original(path)
+            return value+b' ' if path==ROOT/reference.path else value
+        with patch.object(Path,'read_bytes',altered), \
+             self.assertRaisesRegex(runner.Stop,'STEP7_AUTHORITY_ARTIFACT_HASH'):
+            runner.verify_authority_artifacts(PRODUCTION_AUTHORITY)
 
 
 class CatalogTests(unittest.TestCase):
@@ -1331,6 +1405,7 @@ class RealExternalTransactionTests(unittest.TestCase):
                 p.relative_to(root).as_posix(): p.read_bytes().replace(b'\r\n', b'\n')
                 for directory in ('services/api/src/jous_api', 'services/api/migrations')
                 for p in (root/directory).rglob('*.py')}
+            runner._RESOLVED_AUTHORITY = PRODUCTION_AUTHORITY
             runner.install_source_importer()
             runner.load_dependencies()
             class DBAPI:
@@ -1361,7 +1436,7 @@ class RealExternalTransactionTests(unittest.TestCase):
                     assert len(steps) == 1
                     function = steps[0].migration_fn
                     assert function.__globals__['revision'] == '0002_runtime_rls'
-                    assert Path(function.__code__.co_filename) == root/runner.MIGRATION_PATH
+                    assert Path(function.__code__.co_filename) == root/PRODUCTION_AUTHORITY.migration_0002_git_blob.path
                     with context.begin_transaction(_per_migration=True):
                         assert connection.get_transaction() is outer
                 with (patch.object(runner, 'verified_module', source),
@@ -1376,7 +1451,7 @@ class RealExternalTransactionTests(unittest.TestCase):
                     runner_engine.assert_not_called()
                 assert seen == [connection]
                 assert root/'services/api/migrations/env.py' in loaded
-                assert root/runner.MIGRATION_PATH in loaded
+                assert root/PRODUCTION_AUTHORITY.migration_0002_git_blob.path in loaded
                 assert any(p.name == 'config.py' and 'jous_api' in p.parts for p in loaded)
                 assert pyfiles.load_module_py is original_loader
                 assert physical.commits == 0 and outer.is_active
@@ -1389,7 +1464,8 @@ class RealExternalTransactionTests(unittest.TestCase):
                    if name != 'jous_api' and not name.startswith('jous_api.')}
         with (patch.dict(sys.modules,modules,clear=True),patch.object(sys,'meta_path',list(sys.meta_path)),
               patch.object(sys,'path',list(sys.path)),redirect_stdout(io.StringIO()) as output):
-            exec(compile(code,'<offline-source-integration>','exec'),{})
+            exec(compile(code,'<offline-source-integration>','exec'),
+                 {'PRODUCTION_AUTHORITY':PRODUCTION_AUTHORITY})
         self.assertIn('OFFLINE_SOURCE_ONLY_0002_PASS',output.getvalue())
 
 
@@ -1459,14 +1535,15 @@ class ExecutionSurfaceTests(unittest.TestCase):
 
     def test_strict_base64_rejects_excess_padding_and_payload(self):
         pem,der=certificate('strict fixture')
-        with patch.object(runner,'CA_SHA',hashlib.sha256(der).hexdigest()):
-            self.assertEqual(runner.approved_ca(pem).get_ca_certs(binary_form=True),[der])
+        with patch.object(runner,'_RESOLVED_TARGET_CONTRACT',
+                          replace(PRODUCTION_TARGET,ca_sha256=hashlib.sha256(der).hexdigest())):
+            self.assertEqual(runner.approved_ca(pem,hashlib.sha256(der).hexdigest()).get_ca_certs(binary_form=True),[der])
             for payload in ('AAAA\n','=\n','!\n'):
                 value=pem.replace('-----END CERTIFICATE-----',payload+'-----END CERTIFICATE-----')
-                with self.subTest(payload=payload), self.assertRaises(runner.Stop): runner.approved_ca(value)
+                with self.subTest(payload=payload), self.assertRaises(runner.Stop): runner.approved_ca(value,hashlib.sha256(der).hexdigest())
             lines=pem.splitlines()
             truncated='\n'.join(lines[:1]+[lines[1][:-1]]+lines[2:])+'\n'
-            with self.assertRaises(runner.Stop): runner.approved_ca(truncated)
+            with self.assertRaises(runner.Stop): runner.approved_ca(truncated,hashlib.sha256(der).hexdigest())
 
 
 class BoundaryRegressionTests(unittest.TestCase):
@@ -1476,8 +1553,8 @@ class BoundaryRegressionTests(unittest.TestCase):
             root=Path(name)
             for path in ('services/api/infrastructure','services/api/src','services/api/migrations/versions'):
                 (root/path).mkdir(parents=True)
-            source=root/runner.MIGRATION_PATH
-            approved=(ROOT/runner.MIGRATION_PATH).read_bytes()
+            source=root/PRODUCTION_AUTHORITY.migration_0002_git_blob.path
+            approved=(ROOT/PRODUCTION_AUTHORITY.migration_0002_git_blob.path).read_bytes()
             source.write_bytes(approved)
             cache=source.parent/'__pycache__'/ '0002_runtime_rls.cpython-312.pyc'
             cache.parent.mkdir()
@@ -1487,7 +1564,7 @@ class BoundaryRegressionTests(unittest.TestCase):
             with (patch.object(runner,'ROOT',root),
                   patch.object(runner,'trusted_launch_gate'),
                   patch.object(runner,'cached_jous_gate'),
-                  patch.object(runner,'repository_gate',side_effect=lambda sha: runner.execution_surface_gate({runner.MIGRATION_PATH})),
+                  patch.object(runner,'repository_gate',side_effect=lambda sha: runner.execution_surface_gate({PRODUCTION_AUTHORITY.migration_0002_git_blob.path})),
                   patch.object(runner.os.environ,'get',side_effect=lambda key,*args: (_ for _ in ()).throw(AssertionError('credentials read')) if key=='JOUS_MIGRATION_DATABASE_URL' else None),
                   patch.object(runner,'create_async_engine') as engine, redirect_stdout(io.StringIO()) as output):
                 self.assertEqual(runner.main(['--confirm-managed-mutation','--approved-execution-sha',APPROVED_SHA]),1)
@@ -1537,6 +1614,8 @@ class CachedJousTests(unittest.TestCase):
         def get(name, *args):
             if name == 'JOUS_ENVIRONMENT':
                 return 'production'
+            if name == 'JOUS_DATABASE_TARGET_CONTRACT':
+                return None
             if name == 'JOUS_MIGRATION_DATABASE_URL':
                 reads.append(name)
                 return None

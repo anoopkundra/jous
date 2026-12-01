@@ -15,7 +15,7 @@ f=fixture.runner.execution_contract()
 class CatalogRemediationTests(unittest.TestCase):
     def setUp(self):
         self.actual=independent.observations()
-        self.data=f._read(f.load_final_contract(),f.ApprovedFinalContract)
+        self.data=f._read(f.load_final_contract(fixture.PRODUCTION_AUTHORITY),f.ApprovedFinalContract)
         self.expected=self.data['builtins']
     def reject_actual(self,kind,key,value,oid=None):
         actual=copy.deepcopy(self.actual)
@@ -28,7 +28,7 @@ class CatalogRemediationTests(unittest.TestCase):
         row=next(r for r in data['builtins'][kind] if r['oid']==oid) if oid else data['builtins'][kind][0]
         row[key]=value
         with patch.object(f,'load',return_value=data),self.assertRaisesRegex(f.ContractRejected,'^'+gate+'$'):
-            f.load_final_contract()
+            f.load_final_contract(fixture.PRODUCTION_AUTHORITY)
     # Authority/correctness: these values come from retained source, never from the policy artifact.
     def test_independent_fixture_against_pinned_bki(self):
         self.assertEqual(independent.from_authority(),self.actual)
@@ -41,7 +41,7 @@ class CatalogRemediationTests(unittest.TestCase):
     def test_bootstrap_owner_and_managed_stable_name_authority(self):
         receipt=json.loads((independent.ROOT/'AUTHORITY.json').read_bytes())
         binding=receipt['owner_name_authority']
-        raw=(fixture.ROOT/fixture.runner.MANIFEST_PATH).read_bytes()
+        raw=(fixture.ROOT/fixture.PRODUCTION_AUTHORITY.public_manifest.path).read_bytes()
         self.assertEqual(hashlib.sha256(raw).hexdigest(),binding['base_sha256'])
         proc=next(p for p in json.loads(raw)['referent_bindings']['functions'] if p['oid']==141)
         self.assertEqual((proc['proowner'],proc['owner']),(10,'supabase_admin'))
@@ -123,7 +123,10 @@ class CatalogRemediationTests(unittest.TestCase):
         self.assertNotIn("d['builtins']",inspect.getsource(fixture.final_material))
     def test_impossible_expected_fails_before_lifecycle(self):
         data=copy.deepcopy(self.data);data['builtins']['functions'][0]['prokind']=False
-        with patch.object(f,'load',return_value=data),self.assertRaisesRegex(f.ContractRejected,'BUILTIN_EXPECTED_DOMAIN'):
+        original=f.load
+        def selected(path,digest):
+            return data if path==fixture.PRODUCTION_AUTHORITY.policy_contract.path else original(path,digest)
+        with patch.object(f,'load',side_effect=selected),self.assertRaisesRegex(f.ContractRejected,'BUILTIN_EXPECTED_DOMAIN'):
             fixture.runner.public_contract()
     def test_no_installed_postgresql_test_dependency(self):
         self.assertNotIn('C:/Program Files',inspect.getsource(independent))

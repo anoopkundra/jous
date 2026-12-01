@@ -27,6 +27,7 @@ from uuid import UUID
 sys.path[:0] = [str(ROOT/'tests'), str(ROOT/'services/api/src')]
 with patch.object(platform, 'uname', return_value=foundation.TEST_UNAME):
     import test_step7_atomic_runner as fixture
+os.environ['JOUS_ENVIRONMENT'] = 'production'
 sys.path[:0] = [str(ROOT/'tests'), str(ROOT/'services/api/src')]
 from jous_api import runtime_policy as policy, runtime_transport as transport
 from jous_api import step7_execution_contract as f
@@ -92,7 +93,8 @@ class PolicyAuthorityTests(unittest.TestCase):
         with self.assertRaises(f.ContractRejected):policy.verify(c)
         self.assertNotIn(policy.step7_catalog.POLICY_SQL,c.events)
     def test_same_migration_runtime_authority(self):
-        self.assertEqual(f.POLICY_SHA, fixture.runner.execution_contract().POLICY_SHA)
+        self.assertEqual(fixture.PRODUCTION_AUTHORITY.policy_contract.digest,
+                         fixture.runner.resolved_authority().policy_contract.digest)
         runtime = PolicyConnection();policy.verify(runtime)
         self.assertNotIn('APPROVED_POLICY_CONTRACT',inspect.getsource(policy))
         self.assertIn('verify_policy_rows',inspect.getsource(policy))

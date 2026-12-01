@@ -4,19 +4,56 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
+import os
 from weakref import WeakKeyDictionary
 
 ROOT = Path(__file__).resolve().parents[4]
-M1_PATH = 'services/api/infrastructure/step7_operator514_amendment.json'
-POLICY_PATH = 'services/api/infrastructure/step7_policy_template_contract.json'
-M1_SHA = '10264e9561a030e4a36b3efa4dc4ccc6eacec5632f6b9dcef7825398de4bc545'
-POLICY_SHA = '1d212a755e951be68094981e97486c8cbf10d8c28bf8d845e9b252f183391648'
-BASE_SHA = '60efef97d11e85a0be679a32f5aa3163f35017f4bebf8d6120bdb183731734e0'
-AUTHORIZE_SHA = 'ad494861a54cb78afa1235fa661a046e2ed182605b7bb6295579968be22497f3'
-MANAGED_SHA = '922b335f605d9f96b14791bdb2d4896d2c55f43e7ad0f0116417c54a2826ee79'
-HISTORICAL_SHA = '9b8ccd7f791134ff51f299d930b2c8678cd21f19160e582791d296fa442009e5'
-OPERATOR_SQL_SHA = 'c2834fafc2a98d08805ede9c1fb2332a607977895c0654996487717e2d218256'
 _issued = WeakKeyDictionary()
+_contract_digests = WeakKeyDictionary()
+
+def _resolved_authority(authority):
+    if authority is None:
+        # Non-runner consumers resolve through the same canonical target and
+        # closed selector; the atomic runner supplies its already-resolved value.
+        from jous_api.database_target import approved_target
+        from jous_api.step7_execution_authority import resolve_step7_authority
+        try:
+            target = approved_target(os.environ.get('JOUS_ENVIRONMENT'),
+                os.environ.get('JOUS_DATABASE_TARGET_CONTRACT'))
+            authority = resolve_step7_authority(target)
+        except Exception as error:
+            category = str(error)
+            if category in ('NO_APPROVED_DEVELOPMENT_STEP7_AUTHORITY',
+                            'STEP7_ENVIRONMENT_NOT_APPROVED',
+                            'STEP7_TARGET_CONTRACT_MISMATCH',
+                            'DATABASE_TARGET_CONTRACT_REQUIRED',
+                            'TARGET_CONTRACT_REQUIRED'):
+                raise ContractRejected(category) from None
+            raise ContractRejected('AUTHORITY_REQUIRED') from None
+    else:
+        from dataclasses import is_dataclass
+        parameters=getattr(type(authority),'__dataclass_params__',None)
+        require(is_dataclass(authority) and type(authority).__name__=='ResolvedStep7Authority' and
+                type(authority).__module__=='jous_api.step7_execution_authority' and
+                parameters is not None and parameters.frozen, 'AUTHORITY_REQUIRED')
+    required = ('environment','target_contract_sha256','public_manifest',
+                'policy_contract','policy_lineage','operator_amendment',
+                'realtime_evidence','migration_checkpoint','migration_target',
+                'migration_0001_git_blob','migration_0002_git_blob')
+    require(type(getattr(authority, 'environment', None)) is str and
+            all(hasattr(authority, name) for name in required), 'AUTHORITY_REQUIRED')
+    return authority
+
+def _lineage(authority):
+    pairs = authority.policy_lineage
+    require(type(pairs) is tuple and all(type(pair) is tuple and len(pair)==2 for pair in pairs),
+            'AUTHORITY_LINEAGE')
+    result = dict(pairs)
+    require(len(result) == len(pairs) and set(result) == {
+        'base_manifest_sha256','authorize_sha256','operator_amendment_sha256',
+        'managed_evidence_sha256','historical_evidence_sha256','operator_sql_sha256',
+        'migration_0001_git_blob','migration_0002_git_blob'}, 'AUTHORITY_LINEAGE')
+    return result
 
 class ContractRejected(ValueError):
     pass
@@ -84,21 +121,36 @@ class ObservedPolicySet:
 class VerifiedPolicyContinuity:
     payload: bytes
 
-def _issue(cls, value):
-    obj=cls(canonical(value)); _issued[obj]=obj.payload; return obj
+def _issue(cls, value, contract_digest=None):
+    obj=cls(canonical(value)); _issued[obj]=obj.payload
+    if contract_digest is not None: _contract_digests[obj]=contract_digest
+    return obj
+
+def _digest(obj, cls):
+    require(type(obj) is cls and _issued.get(obj) == obj.payload and obj in _contract_digests,
+            'BINDING_TRUST_TYPE')
+    return _contract_digests[obj]
+
+def _manifest_target(authority):
+    path=ROOT/authority.public_manifest.path
+    require(path.is_file() and not path.is_symlink(),'CONTRACT_PATH')
+    raw=path.read_bytes()
+    require(hashlib.sha256(raw).hexdigest()==authority.public_manifest.digest,'CONTRACT_HASH')
+    return parse(raw)['target_contract']
 
 def _read(obj, cls):
     require(type(obj) is cls and _issued.get(obj) == obj.payload,'BINDING_TRUST_TYPE')
     return parse(obj.payload)
 
-def apply_m1(base):
-    amendment=load(M1_PATH,M1_SHA)
+def apply_m1(base, authority=None):
+    authority=_resolved_authority(authority);lineage=_lineage(authority)
+    amendment=load(authority.operator_amendment.path,authority.operator_amendment.digest)
     expected_keys={'schema','base_manifest_sha256','evidence_sha256','observation',
                    'base_operator','add_fields','migration_execution_approved','runtime_activation_approved'}
     require(set(amendment)==expected_keys,'M1_SCHEMA')
     exact({k:amendment[k] for k in expected_keys-{'base_operator'}},dict(
-        schema='jous.step7.operator514-amendment.v1',base_manifest_sha256=BASE_SHA,
-        evidence_sha256=MANAGED_SHA,observation=dict(sql_sha256=OPERATOR_SQL_SHA,
+        schema='jous.step7.operator514-amendment.v1',base_manifest_sha256=lineage['base_manifest_sha256'],
+        evidence_sha256=lineage['managed_evidence_sha256'],observation=dict(sql_sha256=lineage['operator_sql_sha256'],
         parameters={'ids':[514]},operator_oid=514),add_fields=dict(oprcanmerge=False,oprcanhash=False),
         migration_execution_approved=False,runtime_activation_approved=False),'M1_LINKAGE')
     operators=base['referent_bindings']['operators']
@@ -110,15 +162,20 @@ def apply_m1(base):
     result['referent_bindings']['operators'][0]['oprcanhash']=False
     return result
 
-def load_final_contract():
-    data=load(POLICY_PATH,POLICY_SHA)
+def load_final_contract(authority=None):
+    authority=_resolved_authority(authority);lineage=_lineage(authority)
+    policy_digest=authority.policy_contract.digest
+    data=load(authority.policy_contract.path,policy_digest)
     require(set(data)=={'schema','parents','evidence','migrations','target','templates','policies',
         'numeric_audit','builtins','relations','helpers','created_schema','io','bitmap','provenance',
         'policy_oid_rule','two_pass','slot_bindings','null_positions','migration_execution_approved','runtime_activation_approved'},'POLICY_CONTRACT_SCHEMA')
-    exact(data['parents'],dict(base=BASE_SHA,authorize=AUTHORIZE_SHA,m1=M1_SHA),'CONTRACT_PARENT')
-    exact(data['evidence'],dict(managed=MANAGED_SHA,historical=HISTORICAL_SHA),'CONTRACT_EVIDENCE')
-    exact(data['migrations'],{'0001':'a78d9035cc39f1c5030b6ae436506d9d5ae3c978',
-         '0002':'cae08d9cf548480fb5d064becca1e89ca2dd898b'},'CONTRACT_MIGRATION')
+    exact(data['parents'],dict(base=lineage['base_manifest_sha256'],
+         authorize=lineage['authorize_sha256'],m1=authority.operator_amendment.digest),'CONTRACT_PARENT')
+    exact(data['evidence'],dict(managed=lineage['managed_evidence_sha256'],
+         historical=lineage['historical_evidence_sha256']),'CONTRACT_EVIDENCE')
+    exact(data['migrations'],{'0001':authority.migration_0001_git_blob.digest,
+         '0002':authority.migration_0002_git_blob.digest},'CONTRACT_MIGRATION')
+    exact(data['target'],_manifest_target(authority),'CONTRACT_TARGET')
     require(data['schema']=='jous.step7.policy-template-contract.v1' and
             data['migration_execution_approved'] is False and data['runtime_activation_approved'] is False,
             'CONTRACT_APPROVAL')
@@ -140,7 +197,7 @@ def load_final_contract():
         functions[2952]['input_oids']==[2275] and functions[2952]['prorettype']==2950,
         'TYPE_IO_LINKAGE_MISMATCH')
     validate_templates(data)
-    return _issue(ApprovedFinalContract,data)
+    return _issue(ApprovedFinalContract,data,policy_digest)
 
 def validate_templates(data):
     seen=set()
@@ -282,7 +339,9 @@ def _existing(connection, contract, query, migrated):
     c=_read(contract,ApprovedFinalContract)
     target=query(connection,TARGET_SQL)
     require(len(target)==1,'TARGET_CONTEXT_MISMATCH')
-    target=target[0];expected=dict(c['target']['database'],server_version='17.11',server_version_num=170011)
+    target=target[0];expected=dict(c['target']['database'],
+        server_version=c['target']['server_version'],
+        server_version_num=c['target']['server_version_num'])
     exact(target,expected,'TARGET_CONTEXT_MISMATCH')
     roles=query(connection,ROLE_SQL)
     require(len(roles)==3 and len({r['rolname'] for r in roles})==3 and
@@ -319,7 +378,7 @@ def _existing(connection, contract, query, migrated):
             exact(a,w,'RELATION_LAYOUT_MISMATCH')
         stable=dict(r);stable.pop('relforcerowsecurity');stable['columns']=cols;snapshots.append(stable)
     require(len(columns)==sum(len(r['columns']) for r in snapshots),'COLUMN_BINDING_MISMATCH')
-    return dict(contract=POLICY_SHA,target=target,roles=rolemap,builtins=builtins,
+    return dict(contract=_digest(contract,ApprovedFinalContract),target=target,roles=rolemap,builtins=builtins,
                 relations=sorted(snapshots,key=lambda x:x['name']))
 
 def freeze_pre_migration_bindings(connection,contract,query):
@@ -355,6 +414,8 @@ CREATED_SCHEMA_ACL_SQL="""SELECT a.grantee,a.privilege_type,a.is_grantable FROM 
 
 def verify_created_security_objects(connection,contract,existing,query):
     c=_read(contract,ApprovedFinalContract);b=_read(existing,VerifiedExistingBindings)
+    digest=_digest(contract,ApprovedFinalContract)
+    require(b['contract']==digest,'POLICY_BINDING_MISMATCH')
     rows=query(connection,CREATED_SQL)
     require(len(rows)==2 and len({r['oid'] for r in rows})==2 and
             len({r['namespace_oid'] for r in rows})==1,'POLICY_BINDING_MISMATCH')
@@ -379,15 +440,16 @@ def verify_created_security_objects(connection,contract,existing,query):
     expected_schema_acl=[dict(grantee=b['roles'][role],privilege_type='USAGE',is_grantable=False)
         for role in ('jous_runtime','jous_security_reader')]
     require(_multiset(schema_acl,expected_schema_acl),'SCHEMA_ACL')
-    return _issue(VerifiedCreatedBindings,dict(contract=POLICY_SHA,
+    return _issue(VerifiedCreatedBindings,dict(contract=digest,
         existing_sha256=hashlib.sha256(existing.payload).hexdigest(),
         rows=sorted(rows,key=lambda r:r['proname']),
-        acl=sorted(acl,key=canonical),schema_acl=sorted(schema_acl,key=canonical)))
+        acl=sorted(acl,key=canonical),schema_acl=sorted(schema_acl,key=canonical)),digest)
 
 def instantiate_policy_expectations(contract, existing, created):
     c=_read(contract,ApprovedFinalContract);b=_read(existing,VerifiedExistingBindings);h=_read(created,VerifiedCreatedBindings)
-    require(b['contract']==h['contract']==POLICY_SHA and
-        h['existing_sha256']==hashlib.sha256(existing.payload).hexdigest(),'POLICY_BINDING_MISMATCH')
+    digest=_digest(contract,ApprovedFinalContract)
+    require(b['contract']==h['contract']==digest and
+            h['existing_sha256']==hashlib.sha256(existing.payload).hexdigest(),'POLICY_BINDING_MISMATCH')
     bindings={'relation:'+r['name']:r['oid'] for r in b['relations']}
     bindings.update({'helper:'+r['proname']:r['oid'] for r in h['rows']})
     clauses={}
@@ -404,7 +466,7 @@ def instantiate_policy_expectations(contract, existing, created):
             owner_oid=b['roles']['postgres'],policy_name=p['policy_name'],command=p['command'],
             permissive=p['permissive'],role_oids=[b['roles'][p['role_binding'].split(':',1)[1]]],role_contract=True,
             using_tree=clauses.get(p['qual_template']),check_tree=clauses.get(p['with_check_template'])))
-    return _issue(ExpectedPolicySet,records)
+    return _issue(ExpectedPolicySet,records,digest)
 
 def collect_actual_policy_rows(connection,query,sql):
     return _issue(ObservedPolicySet,query(connection,sql))
