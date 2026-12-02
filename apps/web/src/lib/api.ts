@@ -1,4 +1,5 @@
 import { accessToken } from "./supabase/server";
+import { syntheticPreviewEnabled, syntheticResponse } from "./synthetic-preview";
 import { allowedRoute, limitedBytes, withinDeadline, API_DEADLINE_MS } from "./security";
 export class ApiError extends Error { constructor(public status: number, public sessionMissing = false) { super("Project access unavailable"); } }
 export type Project = { id: string; name: string; description: string | null; status: string; created_at: string; updated_at: string };
@@ -7,6 +8,7 @@ export type Me = { user_id: string; organization: { id: string; name: string } }
 export async function backend(path: string, method = "GET", body?: string) {
   const parsed = new URL(path, "http://internal.invalid");
   if (!path.startsWith("/api/") || !allowedRoute(parsed.pathname.slice(5).split("/"), method)) throw new ApiError(404);
+  if (syntheticPreviewEnabled()) { const result = syntheticResponse(path, method); if (!result) throw new ApiError(404); return result; }
   try { return await withinDeadline(async (signal) => {
   const token = await accessToken(signal); signal.throwIfAborted(); if (!token) throw new ApiError(401, true);
   const rawOrigin = process.env.JOUS_API_INTERNAL_ORIGIN;

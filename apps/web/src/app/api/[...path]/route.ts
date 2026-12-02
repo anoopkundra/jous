@@ -1,11 +1,13 @@
 import { NextResponse } from "next/server";
 import { backend, ApiError } from "@/lib/api";
 import { allowedRoute, limitedBytes, unsafeRequestAllowed } from "@/lib/security";
+import { syntheticPreviewEnabled } from "@/lib/synthetic-preview";
 export const dynamic = "force-dynamic";
 const headers = { "Cache-Control": "private, no-store" };
 async function handle(request: Request, context: { params: Promise<{ path: string[] }> }) {
   const { path } = await context.params;
   if (!allowedRoute(path, request.method)) return NextResponse.json({ error: "Resource unavailable" }, { status: 404, headers });
+  if (syntheticPreviewEnabled() && request.method !== "GET") return NextResponse.json({ error: "Unavailable in synthetic preview" }, { status: 404, headers });
   try {
     const url = new URL(request.url);
     if ([...url.searchParams.keys()].some((key) => !["limit", "after"].includes(key)) || (url.search && !(request.method === "GET" && path.join("/") === "projects"))) throw new ApiError(422);

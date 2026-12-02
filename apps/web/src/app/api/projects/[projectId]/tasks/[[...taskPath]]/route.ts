@@ -1,11 +1,13 @@
 import { NextResponse } from 'next/server';
 import { taskBackend, taskPathAllowed, TaskApiError } from '@/lib/task-api';
 import { limitedBytes, unsafeRequestAllowed } from '@/lib/security';
+import { syntheticPreviewEnabled } from '@/lib/synthetic-preview';
 export const dynamic='force-dynamic';
 const headers={'Cache-Control':'private, no-store'};
 async function handle(request: Request, context: {params:Promise<{projectId:string;taskPath?:string[]}>}) {
   const {projectId,taskPath=[]}=await context.params;
   if (!taskPathAllowed(projectId,taskPath,request.method)) return NextResponse.json({error:'Task unavailable'},{status:404,headers});
+  if (syntheticPreviewEnabled() && request.method !== 'GET') return NextResponse.json({error:'Unavailable in synthetic preview'},{status:404,headers});
   try {
     const url=new URL(request.url);
     if (url.search && !(request.method==='GET' && taskPath.length===0)) throw new TaskApiError(422);

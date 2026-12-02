@@ -17,7 +17,7 @@ export type ProviderConnection = {
   revoked_at: string | null;
 };
 
-export function ProviderConnections({ initialConnections }: { initialConnections: ProviderConnection[] }) {
+export function ProviderConnections({ initialConnections, preview = false }: { initialConnections: ProviderConnection[]; preview?: boolean }) {
   const [connections, setConnections] = useState(initialConnections);
   const [mode, setMode] = useState<"connect" | "replace" | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
@@ -67,6 +67,7 @@ export function ProviderConnections({ initialConnections }: { initialConnections
     finally { setBusy(false); }
   }
 
+  if (preview) return <Card><p className="section-kicker">SYNTHETIC PROVIDER STATE</p><h2 className="mt-2 text-xl font-semibold">OpenAI</h2><p className="mt-2 text-sm text-slate-600">Development preview: provider connections and credential entry are unavailable. No provider is contacted.</p></Card>;
   return <div className="space-y-5">
     <Card>
       <div className="flex flex-wrap items-start justify-between gap-5">

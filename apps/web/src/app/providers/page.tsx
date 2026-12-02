@@ -4,6 +4,7 @@ import { Card } from "@/components/ui/card";
 import { ProviderConnections, type ProviderConnection } from "@/components/provider-connections";
 import { AccessUnavailable } from "@/components/session-controls";
 import { ApiError, readApi, type Me } from "@/lib/api";
+import { syntheticPreviewEnabled } from "@/lib/synthetic-preview";
 
 export const dynamic = "force-dynamic";
 
@@ -28,7 +29,7 @@ export default async function ProvidersPage() {
         <p className="eyebrow">SUPPLY</p><h1 id="providers-title" className="page-title">Providers</h1>
         <p className="page-description">Connect your existing AI provider accounts to Jous. You keep your provider relationship while Jous builds the economic layer around your authorized AI supply.</p>
       </div></section>
-      <ProviderConnections initialConnections={connections} />
+      <ProviderConnections initialConnections={connections} preview={syntheticPreviewEnabled()} />
     </main>
   </AppShell>;
 }

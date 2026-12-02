@@ -1,6 +1,7 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { SessionControls } from "@/components/session-controls";
+import { syntheticPreviewEnabled } from "@/lib/synthetic-preview";
 
 export function AppShell({
   identityLabel,
@@ -24,7 +25,7 @@ export function AppShell({
           <span className="organization-label" title={identityLabel} aria-label={`Current organization or project: ${identityLabel}`}>
             {identityLabel}
           </span>
-          <SessionControls />
+          {syntheticPreviewEnabled() ? <span className="text-xs font-semibold text-amber-800">Development • Synthetic Data</span> : <SessionControls />}
         </div>
       </header>
 

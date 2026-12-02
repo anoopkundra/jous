@@ -1,6 +1,7 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { authFetch, withinDeadline } from "../security";
+import { syntheticPreviewEnabled } from "../synthetic-preview";
 export async function updateSession(request: NextRequest) {
   const nonce = btoa(crypto.randomUUID());
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL; const key = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
@@ -9,7 +10,7 @@ export async function updateSession(request: NextRequest) {
   request.headers.set("Content-Security-Policy", csp);
   let response = NextResponse.next({ request });
   // API routes acquire/refresh their own session inside one total bridge budget.
-  if (url && key && !request.nextUrl.pathname.startsWith("/api/")) {
+  if (!syntheticPreviewEnabled() && url && key && !request.nextUrl.pathname.startsWith("/api/")) {
     try { await withinDeadline(async (signal) => {
     const client = createServerClient(url, key, { global: { fetch: authFetch(signal) }, cookieOptions: { path: "/", sameSite: "lax", secure: process.env.NODE_ENV === "production" }, cookies: {
       getAll: () => request.cookies.getAll(),

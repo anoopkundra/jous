@@ -1,5 +1,6 @@
 import { accessToken } from './supabase/server';
 import { limitedBytes, withinDeadline } from './security';
+import { syntheticPreviewEnabled, syntheticResponse } from './synthetic-preview';
 
 export class TaskApiError extends Error {
   constructor(public status: number) { super('Task access unavailable'); }
@@ -11,6 +12,7 @@ export function taskPathAllowed(project: string, tail: string[], method: string)
     (method === 'GET' && tail.length === 1 && (tail[0] === 'options' || uuidPattern.test(tail[0])));
 }
 export async function taskBackend(path: string, method: string, body?: string) {
+  if (syntheticPreviewEnabled()) { const result = syntheticResponse(path, method); if (!result) throw new TaskApiError(404); return result; }
   return withinDeadline(async signal => {
     const token = await accessToken(signal);
     signal.throwIfAborted(); if (!token) throw new TaskApiError(401);

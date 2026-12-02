@@ -4,8 +4,10 @@ import { readApi, ApiError } from "@/lib/api";
 import { AccessUnavailable } from "@/components/session-controls";
 import { LoginForm } from "@/components/login-form";
 import { Card } from "@/components/ui/card";
+import { syntheticPreviewEnabled } from "@/lib/synthetic-preview";
 export const dynamic = "force-dynamic";
 export default async function Login() {
+  if (syntheticPreviewEnabled()) redirect("/overview");
   let usable = false;
   try { await readApi("/api/me"); usable = true; }
   catch (error) { if (!(error instanceof ApiError && error.sessionMissing)) return <AccessUnavailable />; }

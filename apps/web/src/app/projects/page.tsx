@@ -5,6 +5,7 @@ import { ProjectCreateForm } from "@/components/project-create-form";
 import { AccessUnavailable } from "@/components/session-controls";
 import { AppShell } from "@/components/app-shell";
 import { Card } from "@/components/ui/card";
+import { syntheticPreviewEnabled } from "@/lib/synthetic-preview";
 export const dynamic = "force-dynamic";
 export default async function Projects({ searchParams }: { searchParams: Promise<{ after?: string }> }) {
   let me: Me; let page: ProjectPage;
@@ -53,7 +54,7 @@ export default async function Projects({ searchParams }: { searchParams: Promise
           <p className="eyebrow">NEW PROJECT</p>
           <h2 className="mt-2 text-xl font-semibold tracking-tight">Create a project</h2>
           <p className="mb-6 mt-2 text-sm leading-6 text-slate-600">Group related AI tasks under one economic view.</p>
-          <ProjectCreateForm />
+          {syntheticPreviewEnabled() ? <p className="text-sm text-slate-600">Project creation is unavailable in this read-only synthetic preview.</p> : <ProjectCreateForm />}
         </Card>
       </div>
     </div>

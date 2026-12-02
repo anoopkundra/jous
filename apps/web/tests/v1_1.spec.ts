@@ -36,6 +36,7 @@ function json(res: http.ServerResponse, code: number, value: unknown) { res.writ
 function listen(server: http.Server, port: number) { return new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(port, "127.0.0.1", resolve); }); }
 test.beforeAll(async () => {
   test.setTimeout(120000);
+  delete process.env.JOUS_SYNTHETIC_PREVIEW;
   // Only fixture-local origins/keys. No application credential is read.
   Object.assign(process.env, { NEXT_TELEMETRY_DISABLED: "1", NEXT_PUBLIC_SUPABASE_URL: "http://127.0.0.1:8791", NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: "sb_publishable_local_fixture_only", JOUS_API_INTERNAL_ORIGIN: "http://127.0.0.1:8792", JOUS_APP_ORIGIN: base });
   auth = http.createServer(async (req, res) => {
@@ -136,6 +137,16 @@ test.beforeEach(async ({ page }) => { projects = []; providerConnections = []; o
   overview = { project_count: 0, projects_truncated: false, task_count: 0, tasks_truncated: false, execution_count: 0, executions_truncated: false, usage_status: 'UNAVAILABLE', input_tokens: null, output_tokens: null, total_tokens: null, economic_status: 'NO_EXECUTION', computed_cost_usd: null, cost_bearer: null, evidence_truncated: false, models_truncated: false, providers_truncated: false, model_mix: [], provider_mix: [], recent_projects: [] };
   await page.route("**/*", (route) => { const u = new URL(route.request().url()); return ["127.0.0.1", "localhost"].includes(u.hostname) ? route.continue() : route.abort(); }); });
 async function login(page: Page) { await page.goto("/login"); await page.getByLabel("Email address").fill("first@example.test"); await page.getByLabel("Password", { exact: true }).fill("offline-fixture-only"); await page.getByRole("button", { name: "Sign in", exact: true }).click(); await expect(page).toHaveURL(/\/projects$/); }
+
+test('preview is off by default and browser state cannot enable it', async ({ page }) => {
+  await page.context().addCookies([{ name: 'JOUS_SYNTHETIC_PREVIEW', value: 'true', url: base }]);
+  await page.goto('/overview?JOUS_SYNTHETIC_PREVIEW=true');
+  await expect(page).toHaveURL(/\/login/);
+  await expect(page.getByText('Development • Synthetic Data')).toHaveCount(0);
+  await login(page);
+  await expect(page.getByText('Development • Synthetic Data')).toHaveCount(0);
+  await expect(page.getByText('First organization')).toBeVisible();
+});
 
 test("unauthenticated redirects and invalid sign-in fails safely", async ({ page }) => {
   await page.goto("/projects"); await expect(page).toHaveURL(/\/login$/);
