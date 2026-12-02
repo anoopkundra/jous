@@ -1035,7 +1035,9 @@ class LocalGates(unittest.TestCase):
                     runner.connection_gate(URL_TEXT,'unused')
 
     def test_runtime_credential_never_falls_back(self):
-        with (patch.object(runner,'repository_gate'), patch.dict(runner.os.environ,
+        with (patch.object(runner, 'resolve_execution_authority',
+                           return_value=(PRODUCTION_TARGET, PRODUCTION_AUTHORITY)),
+              patch.object(runner,'repository_gate'), patch.dict(runner.os.environ,
                 {'JOUS_ENVIRONMENT':'production','JOUS_DATABASE_URL':URL_TEXT},clear=True), redirect_stdout(io.StringIO()) as output,
                 patch.object(runner,'create_async_engine') as engine):
             self.assertEqual(runner.main(['--confirm-managed-mutation','--approved-execution-sha',APPROVED_SHA,'--ca-file','unused']),1)
@@ -1058,7 +1060,7 @@ class LocalGates(unittest.TestCase):
             self.assertEqual(runner.main(['--confirm-managed-mutation','--approved-execution-sha',
                 APPROVED_SHA,'--ca-file','unused']),1)
             engine.assert_not_called()
-        self.assertIn('NO_APPROVED_DEVELOPMENT_STEP7_AUTHORITY',output.getvalue())
+        self.assertIn('TARGET_CONTRACT_REJECTED',output.getvalue())
 
     def test_authority_consumers_have_no_caller_override_parameters(self):
         self.assertEqual(tuple(inspect.signature(runner.connection_gate).parameters),('secret','ca_path'))
@@ -1698,6 +1700,8 @@ class CachedJousTests(unittest.TestCase):
         modules = self.clean_modules(); reads = []
         def dependencies(): modules['jous_api.database'] = self.inert_module('jous_api.database')
         with (patch.object(sys, 'modules', modules), patch.object(sys, 'meta_path', list(sys.meta_path)),
+              patch.object(runner, 'resolve_execution_authority',
+                           return_value=(PRODUCTION_TARGET, PRODUCTION_AUTHORITY)),
               patch.object(runner, 'trusted_launch_gate'), patch.object(runner, 'repository_gate'),
               patch.object(runner, 'load_dependencies', side_effect=dependencies),
               patch.object(runner, 'create_async_engine') as engine,
@@ -1722,6 +1726,8 @@ class CachedJousTests(unittest.TestCase):
         modules = self.clean_modules(); reads = []
         modules['jous_api2'] = self.inert_module('jous_api2')
         with (patch.object(sys, 'modules', modules), patch.object(sys, 'meta_path', list(sys.meta_path)),
+              patch.object(runner, 'resolve_execution_authority',
+                           return_value=(PRODUCTION_TARGET, PRODUCTION_AUTHORITY)),
               patch.object(runner, 'trusted_launch_gate'), patch.object(runner, 'repository_gate'),
               patch.object(runner, 'load_dependencies'),
               patch.object(runner.os.environ, 'get', self.environment_spy(reads)),

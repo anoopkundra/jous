@@ -1,10 +1,10 @@
 """Offline tests for the separate pinned migration/admin transport."""
 
-import ssl
 import sys
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from pydantic import SecretStr
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "services/api/src"))
@@ -47,43 +47,39 @@ class MigrationTargetTests(unittest.TestCase):
                     migration_transport.TransportRejected):
                 migration_transport.validate_target(url)
 
-    def test_missing_and_wrong_ca_fail_closed(self):
-        settings = MigrationSettings(environment="production", database_url=ADMIN_URL)
+    def test_retired_production_target_fails_closed_before_ca_loading(self):
+        settings = MigrationSettings.model_construct(environment="production",
+            database_url=SecretStr(ADMIN_URL), database_ca_file=None)
         with self.assertRaises(migration_transport.TransportRejected):
             migration_transport.connection_arguments(settings)
-        settings = MigrationSettings(environment="production", database_url=ADMIN_URL, database_ca_file="offline-ca")
+        settings = MigrationSettings.model_construct(environment="production",
+            database_url=SecretStr(ADMIN_URL), database_ca_file="offline-ca")
         with patch.object(Path, "read_text", return_value="not-the-approved-ca"):
             with self.assertRaises(migration_transport.TransportRejected):
                 migration_transport.connection_arguments(settings)
 
-    def test_uses_shared_pinned_hostname_verifying_tls(self):
-        settings = MigrationSettings(environment="production", database_url=ADMIN_URL, database_ca_file="approved-ca")
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        with patch.object(Path, "read_text", return_value="approved-pem"), \
-             patch.object(runtime_transport, "pinned_context", return_value=context) as pin:
-            arguments = migration_transport.connection_arguments(settings)
-        pin.assert_called_once_with("approved-pem", PRODUCTION_TARGET)
-        self.assertIs(arguments["ssl"], context)
-        self.assertEqual(arguments["ssl"].verify_mode, ssl.CERT_REQUIRED)
-        self.assertTrue(arguments["ssl"].check_hostname)
-        self.assertEqual(arguments["target_session_attrs"], "any")
-        self.assertEqual(arguments["timeout"], 5.0)
+    def test_retired_production_target_fails_before_ca_or_connection_authority(self):
+        settings = MigrationSettings.model_construct(environment="production",
+            database_url=SecretStr(ADMIN_URL), database_ca_file="approved-ca")
+        with patch.object(Path, "read_text") as read_ca, \
+             patch.object(runtime_transport, "pinned_context") as pin:
+            with self.assertRaises(migration_transport.TransportRejected):
+                migration_transport.connection_arguments(settings)
+        read_ca.assert_not_called()
+        pin.assert_not_called()
+        self.assertEqual(PRODUCTION_TARGET.environment, "production")
 
 
 class MigrationConfigurationTests(unittest.TestCase):
-    def test_migration_loader_accepts_canonical_url_and_propagates_ca(self):
-        settings = load_migration_settings({
+    def test_migration_loader_rejects_retired_production_target(self):
+        with self.assertRaises(ConfigurationError):
+            load_migration_settings({
             "JOUS_MIGRATION_DATABASE_URL": ADMIN_URL,
             "JOUS_ENVIRONMENT": "production",
             "JOUS_DATABASE_CA_FILE": "operator-pinned-ca.crt",
             "JOUS_DATABASE_TIMEOUT_SECONDS": "4",
             "JOUS_DATABASE_SECURITY_VALIDATION_TIMEOUT_SECONDS": "30",
         })
-        self.assertIsInstance(settings, MigrationSettings)
-        self.assertEqual(settings.database_url.get_secret_value(), ADMIN_URL)
-        self.assertEqual(settings.database_ca_file, "operator-pinned-ca.crt")
-        self.assertEqual(settings.database_timeout_seconds, 4)
-        self.assertEqual(settings.database_security_validation_timeout_seconds, 30)
 
     def test_runtime_and_migration_credentials_never_fallback(self):
         with self.assertRaises(ConfigurationError):
@@ -99,11 +95,8 @@ class MigrationConfigurationTests(unittest.TestCase):
 
 class DatabaseTransportSelectionTests(unittest.TestCase):
     def test_migration_settings_select_only_admin_transport_and_asyncpg(self):
-        settings = load_migration_settings({
-            "JOUS_MIGRATION_DATABASE_URL": ADMIN_URL,
-            "JOUS_DATABASE_CA_FILE": "approved-ca",
-            "JOUS_ENVIRONMENT": "production",
-        })
+        settings = MigrationSettings.model_construct(environment="production",
+            database_url=SecretStr(ADMIN_URL), database_ca_file="approved-ca")
         with patch("jous_api.database.migration_transport.connection_arguments",
                    return_value={"ssl": object(), "timeout": 5, "target_session_attrs": "any"}) as admin, \
              patch("jous_api.database.runtime_transport.connection_arguments") as runtime, \
@@ -119,8 +112,8 @@ class DatabaseTransportSelectionTests(unittest.TestCase):
         database.engine.dispose()
 
     def test_runtime_settings_select_only_runtime_transport(self):
-        settings = Settings(environment="production", database_url=RUNTIME_URL,
-                            database_ca_file="approved-ca")
+        settings = Settings.model_construct(environment="production",
+            database_url=SecretStr(RUNTIME_URL), database_ca_file="approved-ca")
         with patch("jous_api.database.runtime_transport.connection_arguments",
                    return_value={"ssl": object(), "timeout": 5, "target_session_attrs": "any"}) as runtime, \
              patch("jous_api.database.migration_transport.connection_arguments") as admin, \
@@ -132,8 +125,8 @@ class DatabaseTransportSelectionTests(unittest.TestCase):
         database.engine.dispose()
 
     def test_migration_transport_failure_prevents_engine_creation(self):
-        settings = load_migration_settings({"JOUS_MIGRATION_DATABASE_URL": ADMIN_URL,
-                                            "JOUS_ENVIRONMENT": "production"})
+        settings = MigrationSettings.model_construct(environment="production",
+            database_url=SecretStr(ADMIN_URL), database_ca_file=None)
         with patch("jous_api.database.create_async_engine") as create:
             with self.assertRaises(DatabaseUnavailable):
                 Database(settings)

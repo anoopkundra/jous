@@ -9,12 +9,19 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from types import MappingProxyType
 
 
 PRODUCTION_PROJECT = "aqcixpoorbhjgvdkdjqd"
 PRODUCTION_HOST = "aws-0-ca-central-1.pooler.supabase.com"
 PRODUCTION_CA_SHA256 = "807025ad50d4ed219d2c9c7d299c004f824eb00cf7f65afef607d07b72e6cafa"
 PRODUCTION_STEP7_MANIFEST_SHA256 = "60efef97d11e85a0be679a32f5aa3163f35017f4bebf8d6120bdb183731734e0"
+# Historical Production evidence is retained below for audit and comparison.
+# The physical project has since been explicitly registered as Development;
+# these values do not grant current Production target authority.
+DEVELOPMENT_PROJECT = "aqcixpoorbhjgvdkdjqd"
+DEVELOPMENT_HOST = "aws-0-ca-central-1.pooler.supabase.com"
+DEVELOPMENT_CA_SHA256 = "807025ad50d4ed219d2c9c7d299c004f824eb00cf7f65afef607d07b72e6cafa"
 _HEX = re.compile(r"^[0-9a-f]{64}$")
 _PROJECT = re.compile(r"^[a-z0-9]{20}$")
 _POOLER_HOST = re.compile(r"^[a-z0-9-]+\.pooler\.supabase\.com$")
@@ -93,8 +100,7 @@ class DatabaseTargetContract(DatabaseTargetIdentity):
         self.validate_identity()
         if not _HEX.fullmatch(self.step7_manifest_sha256):
             raise TargetContractRejected("TARGET_CONTRACT_SHAPE")
-        if self.environment == "development" and (
-                self.project_ref == PRODUCTION_PROJECT or
+        if (self.environment == "development" and
                 self.step7_manifest_sha256 == PRODUCTION_STEP7_MANIFEST_SHA256):
             raise TargetContractRejected("CROSS_ENVIRONMENT_TARGET")
         return self
@@ -139,21 +145,60 @@ PRODUCTION_TARGET = DatabaseTargetContract(
     step7_manifest_sha256=PRODUCTION_STEP7_MANIFEST_SHA256,
 )
 
+# Closed current target-identity registration. PRODUCTION_TARGET above remains
+# a historical contract value only; it is deliberately absent from this map.
+DEVELOPMENT_TARGET_IDENTITY = DatabaseTargetIdentity(
+    environment="development", project_ref=DEVELOPMENT_PROJECT,
+    host=DEVELOPMENT_HOST, port=5432, database="postgres",
+    transport_mode="supabase_session_pooler", runtime_role="jous_runtime",
+    migration_role="postgres", economic_processor_role="jous_economic_processor",
+    ca_sha256=DEVELOPMENT_CA_SHA256,
+).validate_identity()
+
+_REGISTERED_TARGET_IDENTITIES = MappingProxyType({
+    "development": DEVELOPMENT_TARGET_IDENTITY,
+})
+
+
+def _require_unique_registered_projects(registrations):
+    refs = [identity.project_ref for identity in registrations.values()]
+    if len(refs) != len(set(refs)):
+        raise TargetContractRejected("TARGET_PROJECT_CROSS_ENVIRONMENT")
+
+
+_require_unique_registered_projects(_REGISTERED_TARGET_IDENTITIES)
+
+
+def registered_target_identities():
+    """Return the immutable current identity registration for audit/tests."""
+    return _REGISTERED_TARGET_IDENTITIES
+
+
+def approved_identity(environment: str | None, configured: str | None = None) -> DatabaseTargetIdentity:
+    """Resolve identity only; configuration can confirm but cannot create authority."""
+    if environment == "production":
+        raise TargetContractRejected("NO_APPROVED_PRODUCTION_DATABASE_TARGET")
+    if environment != "development":
+        raise TargetContractRejected("TARGET_CONTRACT_REQUIRED")
+    approved = _REGISTERED_TARGET_IDENTITIES[environment]
+    if configured is not None:
+        candidate = DatabaseTargetIdentity.from_identity_json(configured)
+        if candidate != approved:
+            raise TargetContractRejected("DEVELOPMENT_TARGET_IDENTITY_MISMATCH")
+    return approved
+
 
 def approved_target(environment: str | None, configured: str | None = None) -> DatabaseTargetContract:
-    """Resolve exactly one environment contract; Production is never configurable."""
+    """Resolve only a fully certified operational target, never identity alone."""
     if environment == "production":
-        if configured:
-            candidate = DatabaseTargetContract.from_json(configured)
-            if candidate != PRODUCTION_TARGET:
-                raise TargetContractRejected("PRODUCTION_TARGET_MISMATCH")
-        return PRODUCTION_TARGET
-    if environment != "development" or not configured:
+        raise TargetContractRejected("NO_APPROVED_PRODUCTION_DATABASE_TARGET")
+    if environment == "development":
+        # Check any supplied identity against the closed registration, then
+        # remain fail-closed until independent operational certification.
+        approved_identity(environment, configured)
+        raise TargetContractRejected("DEVELOPMENT_OPERATIONAL_TARGET_UNAVAILABLE")
+    if environment != "development":
         raise TargetContractRejected("TARGET_CONTRACT_REQUIRED")
-    contract = DatabaseTargetContract.from_json(configured)
-    if contract.environment != environment:
-        raise TargetContractRejected("TARGET_ENVIRONMENT_MISMATCH")
-    return contract
 
 
 def production_contract_json() -> str:
