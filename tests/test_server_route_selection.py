@@ -4,29 +4,54 @@ from decimal import Decimal
 from types import SimpleNamespace
 from uuid import uuid4
 import unittest
+from unittest.mock import patch
 
+from jous_api.authorized_supply_universe import (
+    AuthorizedSupplyUniverse,
+    CurrentSupplyEvidence,
+    SupplyRouteBinding,
+    SupplyUniverseError,
+)
+from jous_api.customer_supply_policy import (
+    CommercialEligibilityEvidence,
+    CommercialEligibilityStatus,
+    CustomerSupplyPolicy,
+    PolicyStatus,
+    SupplyAuthority,
+    SupplyCandidate,
+    evaluate_customer_supply,
+)
 from jous_api.route_economics import PricingVersion, RouteVersion
 from jous_api.server_route_selection import (
-    RouteCandidate, ServerRouteSelector, _route_version, decision_insert_values,
+    RouteCandidate, RouteSelectionMode, ServerRouteSelector, _route_version,
+    decision_insert_values,
 )
-from jous_supply.registry import HF_ROUTE
+from jous_supply.registry import HF_ROUTE, OPENAI_CUSTOMER_DIRECT_ROUTE
 
 
 NOW = datetime(2026, 11, 24, 12, tzinfo=timezone.utc)
 
 
-def candidate(route_id, *, cost="1", admitted=True, funding=True):
-    route = RouteVersion(
-        route_id=route_id, version=1, logical_model_id=HF_ROUTE.logical_model_id,
-        logical_model_version=1, supplier_id="hugging_face",
+def candidate(route_id, *, cost="1", admitted=True, funding=True,
+              supplier_id="hugging_face", logical_model_id=None,
+              capability_id="text_generation",
+              supply_authority=SupplyAuthority.JOUS_QUALIFIED,
+              dispatch_route=None, route=None, provider_binding=None):
+    logical_model_id = logical_model_id or HF_ROUTE.logical_model_id
+    route_contract = RouteVersion(
+        route_id=route_id, version=1, logical_model_id=logical_model_id,
+        logical_model_version=1, supplier_id=supplier_id,
         supplier_native_model_id=HF_ROUTE.supplier_native_model_id, underlying_provider="DeepInfra",
         route_kind="gateway", gateway_id="hf-test-gateway", provider_selection="pinned",
         service_tier="standard", capabilities=("text_generation",), context_capacity=32768,
         operational_enabled=True, admission_authorized=admitted,
         token_authority_status="verified", route_authority_id="fixture-route-authority",
     )
+    if route is not None:
+        route_contract = route
     pricing = PricingVersion(
-        pricing_version_id=f"price-{route_id}", route_id=route_id, route_version=1,
+        pricing_version_id=f"price-{route_id}", route_id=route_contract.route_id,
+        route_version=route_contract.version,
         service_tier="standard", currency="USD", input_price_per_1m=Decimal(cost),
         output_price_per_1m=Decimal("0"), provider_request_fee=None,
         gateway_request_fee=None, fee_basis_verified=True, source_type="manual_review",
@@ -36,8 +61,55 @@ def candidate(route_id, *, cost="1", admitted=True, funding=True):
     )
     binding = ({"funding_authority_id": uuid4(), "authority_version": 1,
                 "authority_digest": b"x"*32} if funding else None)
-    dispatch = SimpleNamespace(route_id=route_id)
-    return RouteCandidate(dispatch, route, pricing, binding)
+    dispatch = dispatch_route or SimpleNamespace(
+        route_id=route_contract.route_id, supplier_id=route_contract.supplier_id,
+        logical_model_id=route_contract.logical_model_id)
+    return RouteCandidate(dispatch, route_contract, pricing, binding, provider_binding,
+                          supply_authority, capability_id)
+
+
+def authorized_universe(candidates):
+    bindings = []
+    values = {}
+    for item in candidates:
+        identity = SupplyCandidate("org-1", "project-1", item.capability_id,
+                                   item.route.logical_model_id, item.route.supplier_id,
+                                   item.supply_authority)
+        binding = SupplyRouteBinding(identity, item.route.route_id, item.route.version)
+        policy = CustomerSupplyPolicy(
+            "policy-1", 1, "org-1", "project-1", item.capability_id,
+            PolicyStatus.ACTIVE, (item.supply_authority,))
+        commercial = CommercialEligibilityEvidence.for_candidate(
+            identity, evidence_id=f"commercial-{item.route.route_id}",
+            authority_id="commercial-authority", version=1,
+            status=CommercialEligibilityStatus.ELIGIBLE)
+        decision = evaluate_customer_supply(identity, policy, commercial)
+        values[identity] = CurrentSupplyEvidence(
+            "trusted-test-authority", 1, decision.candidate_sha256,
+            policy, commercial, decision)
+        bindings.append(binding)
+    source = SimpleNamespace(resolve_current=lambda identity: values.get(identity))
+    universe = AuthorizedSupplyUniverse.build(bindings, source)
+    return universe, source
+
+
+class AutoUnit:
+    project = SimpleNamespace(id="project-1")
+
+
+def auto_selector(candidates, universe=None, authority_source=None):
+    async def candidate_source(unit, logical_model_id, organization_id, at):
+        return candidates
+
+    async def universe_source(unit, organization_id, project_id, capability_id,
+                              logical_model_id, at):
+        return universe
+
+    return ServerRouteSelector(
+        candidate_source, mode=RouteSelectionMode.AUTO,
+        authorized_universe_source=universe_source if universe is not None else None,
+        supply_authority_source=authority_source,
+    )
 
 
 class ServerRouteSelectionTests(unittest.IsolatedAsyncioTestCase):
@@ -151,6 +223,257 @@ class ServerRouteSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["dispatch_claim_id"], task.dispatch_claim_id)
         self.assertEqual(params["selected_route_id"], "route-a")
         self.assertNotIn("cost_bearer", sql)
+
+    async def _auto_select(self, candidates, universe_candidates=None, *,
+                           authority_source=None, universe=None, selector=None,
+                           **kwargs):
+        if universe_candidates is not None and universe is None:
+            universe, current_source = authorized_universe(universe_candidates)
+            authority_source = current_source if authority_source is None else authority_source
+        if selector is None:
+            selector = auto_selector(candidates, universe, authority_source)
+        return await selector.select(
+            AutoUnit(), HF_ROUTE.logical_model_id, "org-1", decision_time=NOW,
+            input_token_bound=10, output_allowance=10, **kwargs)
+
+    async def test_auto_exact_member_is_the_only_input_to_economic_ranking(self):
+        permitted = candidate("route-authorized")
+        unauthorized = candidate("route-cheaper", cost="0.0001",
+                                 supply_authority=SupplyAuthority.CUSTOMER_AUTHORIZED)
+        universe, source = authorized_universe((permitted,))
+        selector = auto_selector((permitted, unauthorized), universe, source)
+        from jous_api import server_route_selection
+        with patch.object(server_route_selection, "decide_routes",
+                          wraps=server_route_selection.decide_routes) as ranking:
+            result = await self._auto_select((permitted, unauthorized), selector=selector)
+        self.assertIsNotNone(result)
+        self.assertEqual([route.route_id for route in ranking.call_args.args[1]],
+                         ["route-authorized"])
+        self.assertEqual(result.decision.selected_route_id, "route-authorized")
+
+    async def test_auto_candidate_absent_or_added_after_universe_never_reaches_ranking(self):
+        permitted = candidate("route-authorized")
+        added = candidate("route-added", cost="0.00001",
+                          supply_authority=SupplyAuthority.CUSTOMER_AUTHORIZED)
+        universe, source = authorized_universe((permitted,))
+        selector = auto_selector((permitted, added), universe, source)
+        from jous_api import server_route_selection
+        with patch.object(server_route_selection, "decide_routes",
+                          wraps=server_route_selection.decide_routes) as ranking:
+            await self._auto_select((permitted, added), selector=selector)
+        self.assertEqual([route.route_id for route in ranking.call_args.args[1]],
+                         ["route-authorized"])
+
+        # A candidate created after the original universe cannot be appended
+        # by a later source response.
+        selector = auto_selector((added,), universe, source)
+        with patch.object(server_route_selection, "decide_routes") as ranking:
+            self.assertIsNone(await self._auto_select((added,), selector=selector))
+        ranking.assert_not_called()
+
+    async def test_auto_identity_scope_and_authority_mismatches_fail_before_ranking(self):
+        base = candidate("route-base")
+        universe, source = authorized_universe((base,))
+        variants = (
+            replace(base, route=replace(base.route, supplier_id="other-supplier"),
+                    dispatch_route=SimpleNamespace(route_id="route-base", supplier_id="other-supplier",
+                                                   logical_model_id=base.route.logical_model_id)),
+            replace(base, route=replace(base.route, logical_model_id="other.model"),
+                    dispatch_route=SimpleNamespace(route_id="route-base", supplier_id=base.route.supplier_id,
+                                                   logical_model_id="other.model")),
+            replace(base, capability_id="other-capability"),
+            replace(base, route=replace(base.route, route_id="other-route"),
+                    dispatch_route=SimpleNamespace(route_id="other-route", supplier_id=base.route.supplier_id,
+                                                   logical_model_id=base.route.logical_model_id)),
+            replace(base, route=replace(base.route, version=2)),
+            replace(base, supply_authority=SupplyAuthority.CUSTOMER_AUTHORIZED),
+            replace(base, supply_authority=None),
+        )
+        from jous_api import server_route_selection
+        for item in variants:
+            with self.subTest(candidate=item):
+                selector = auto_selector((item,), universe, source)
+                with patch.object(server_route_selection, "decide_routes") as ranking:
+                    self.assertIsNone(await self._auto_select((item,), selector=selector))
+                ranking.assert_not_called()
+
+    async def test_auto_both_supply_authority_substitution_directions_are_rejected(self):
+        for authorized, substituted in (
+            (SupplyAuthority.CUSTOMER_AUTHORIZED, SupplyAuthority.JOUS_QUALIFIED),
+            (SupplyAuthority.JOUS_QUALIFIED, SupplyAuthority.CUSTOMER_AUTHORIZED),
+        ):
+            member_candidate = candidate("route-authority", supply_authority=authorized)
+            universe, source = authorized_universe((member_candidate,))
+            replaced = replace(member_candidate, supply_authority=substituted)
+            selector = auto_selector((replaced,), universe, source)
+            from jous_api import server_route_selection
+            with self.subTest(authorized=authorized, substituted=substituted):
+                with patch.object(server_route_selection, "decide_routes") as ranking:
+                    self.assertIsNone(await self._auto_select((replaced,), selector=selector))
+                ranking.assert_not_called()
+
+    async def test_auto_universe_authority_and_currentness_are_required(self):
+        item = candidate("route-authorized")
+        from jous_api import server_route_selection
+        with patch.object(server_route_selection, "decide_routes") as ranking:
+            self.assertIsNone(await self._auto_select(
+                (item,), selector=auto_selector((item,), universe=None, authority_source=None)))
+        ranking.assert_not_called()
+
+        universe, source = authorized_universe((item,))
+        selector = auto_selector((item,), universe, authority_source=None)
+        with patch.object(server_route_selection, "decide_routes") as ranking:
+            self.assertIsNone(await self._auto_select((item,), selector=selector))
+        ranking.assert_not_called()
+
+        stale = SimpleNamespace(resolve_current=lambda candidate: None)
+        selector = auto_selector((item,), universe, stale)
+        with patch.object(server_route_selection, "decide_routes") as ranking:
+            self.assertIsNone(await self._auto_select((item,), selector=selector))
+        ranking.assert_not_called()
+
+    async def test_auto_downstream_narrowing_and_expansion_behavior(self):
+        first = candidate("route-a")
+        second = candidate("route-b")
+        universe, source = authorized_universe((first, second))
+        # The server candidate source is allowed to narrow the universe.
+        selector = auto_selector((second,), universe, source)
+        from jous_api import server_route_selection
+        with patch.object(server_route_selection, "decide_routes",
+                          wraps=server_route_selection.decide_routes) as ranking:
+            result = await self._auto_select((second,), selector=selector)
+        self.assertIsNotNone(result)
+        self.assertEqual([route.route_id for route in ranking.call_args.args[1]], ["route-b"])
+
+        outsider = candidate("route-outsider", supply_authority=SupplyAuthority.CUSTOMER_AUTHORIZED)
+        selector = auto_selector((first, outsider), universe, source)
+        with patch.object(server_route_selection, "decide_routes",
+                          wraps=server_route_selection.decide_routes) as ranking:
+            await self._auto_select((first, outsider), selector=selector)
+        self.assertEqual([route.route_id for route in ranking.call_args.args[1]], ["route-a"])
+
+    async def test_auto_unauthorized_health_or_credentials_do_not_add_candidates(self):
+        permitted = candidate("route-permitted")
+        attractive = candidate("route-attractive", cost="0.00001", admitted=True,
+                               supply_authority=SupplyAuthority.CUSTOMER_AUTHORIZED,
+                               provider_binding={"credential_available": True})
+        universe, source = authorized_universe((permitted,))
+        selector = auto_selector((permitted, attractive), universe, source)
+        from jous_api import server_route_selection
+        with patch.object(server_route_selection, "decide_routes",
+                          wraps=server_route_selection.decide_routes) as ranking:
+            result = await self._auto_select((permitted, attractive), selector=selector)
+        self.assertIsNotNone(result)
+        self.assertEqual([route.route_id for route in ranking.call_args.args[1]],
+                         ["route-permitted"])
+
+    async def test_auto_customer_direct_exact_customer_authorized_member_remains_compatible(self):
+        from jous_api.openai_route_qualification import OPENAI_ROUTE_QUALIFICATION
+        route = OPENAI_ROUTE_QUALIFICATION.route_version_contract()
+        binding = {
+            "organization_id": "org-1", "connection_id": "connection-1",
+            "credential_version": 3, "transmission_authorization_id": "grant-1",
+            "transmission_authorization_version": 4,
+        }
+        direct = candidate(
+            OPENAI_CUSTOMER_DIRECT_ROUTE.route_id,
+            supplier_id=OPENAI_CUSTOMER_DIRECT_ROUTE.supplier_id,
+            logical_model_id=OPENAI_CUSTOMER_DIRECT_ROUTE.logical_model_id,
+            capability_id="text_generation", supply_authority=SupplyAuthority.CUSTOMER_AUTHORIZED,
+            dispatch_route=OPENAI_CUSTOMER_DIRECT_ROUTE, route=route, provider_binding=binding,
+        )
+        universe, source = authorized_universe((direct,))
+        selector = auto_selector((direct,), universe, source)
+        result = await self._auto_select((direct,), selector=selector,
+                                         openai_admission_binding=binding)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.candidate.dispatch_route, OPENAI_CUSTOMER_DIRECT_ROUTE)
+        self.assertEqual(result.candidate.supply_authority, SupplyAuthority.CUSTOMER_AUTHORIZED)
+
+    async def test_non_auto_behavior_and_candidate_contract_remain_compatible(self):
+        legacy = replace(candidate("legacy-route"), supply_authority=None, capability_id=None)
+        result = await self.select((legacy,))
+        self.assertIsNotNone(result)
+        self.assertEqual(result.decision.selected_route_id, "legacy-route")
+
+    async def test_auto_mode_cannot_be_selected_through_select_or_task_arguments(self):
+        import inspect
+        item = candidate("route-a")
+        parameters = inspect.signature(ServerRouteSelector.select).parameters
+        self.assertNotIn("mode", parameters)
+        self.assertNotIn("authorized_universe", parameters)
+        self.assertNotIn("supply_authority_source", parameters)
+        for client_authority_field in (
+                "supply_authority", "capability_id", "candidate_source",
+                "authorized_universe_source", "current_authority_source"):
+            self.assertNotIn(client_authority_field, parameters)
+        selector = auto_selector((item,), universe=None, authority_source=None)
+        with self.assertRaises(TypeError):
+            await selector.select(AutoUnit(), HF_ROUTE.logical_model_id, "org-1",
+                                  decision_time=NOW, input_token_bound=10, mode="NON_AUTO")
+        self.assertEqual(candidate("x").capability_id, "text_generation")
+        self.assertEqual(candidate("x").capability_id, candidate("x").route.capabilities[0])
+
+    async def test_auto_requires_explicit_supply_authority_and_canonical_capability_metadata(self):
+        authorized = candidate("route-a")
+        universe, source = authorized_universe((authorized,))
+        variants = (
+            replace(authorized, supply_authority=None),
+            replace(authorized, supply_authority="CUSTOMER_AUTHORIZED"),
+            replace(authorized, capability_id=None),
+            replace(authorized, capability_id="unsupported-capability"),
+        )
+        from jous_api import server_route_selection
+        for item in variants:
+            with self.subTest(authority=item.supply_authority, capability=item.capability_id):
+                selector = auto_selector((item,), universe, source)
+                with patch.object(server_route_selection, "decide_routes") as ranking:
+                    self.assertIsNone(await self._auto_select((item,), selector=selector))
+                ranking.assert_not_called()
+
+    async def test_auto_provider_route_funding_and_credential_metadata_cannot_create_authority(self):
+        permitted = candidate("route-authorized")
+        universe, source = authorized_universe((permitted,))
+        # These candidates present plausible labels and customer-associated
+        # metadata, but none is a member of the trusted universe.
+        provider_only = candidate(
+            "openai-customer-direct-route", supplier_id="openai",
+            supply_authority=None, provider_binding={"owner": "customer"},
+        )
+        route_name_only = candidate(
+            "customer-authorized-route", supplier_id="hugging_face",
+            supply_authority=None,
+        )
+        funding_or_credential_only = replace(candidate(
+            "route-funded-for-customer", supplier_id="hugging_face",
+            supply_authority=None,
+            provider_binding={"credential_owner": "customer", "credential_available": True},
+        ), funding_binding={"cost_bearer": "customer", "funding_source": "customer-credit"})
+        candidates = (provider_only, route_name_only, funding_or_credential_only)
+        selector = auto_selector(candidates, universe, source)
+        from jous_api import server_route_selection
+        with patch.object(server_route_selection, "decide_routes") as ranking:
+            self.assertIsNone(await self._auto_select(candidates, selector=selector))
+        ranking.assert_not_called()
+
+    async def test_auto_route_contract_and_dispatch_identity_must_agree(self):
+        permitted = candidate("route-authorized")
+        universe, source = authorized_universe((permitted,))
+        inconsistent = replace(
+            permitted,
+            route=replace(permitted.route, supplier_id="other-supplier"),
+        )
+        selector = auto_selector((inconsistent,), universe, source)
+        from jous_api import server_route_selection
+        with patch.object(server_route_selection, "decide_routes") as ranking:
+            self.assertIsNone(await self._auto_select((inconsistent,), selector=selector))
+        ranking.assert_not_called()
+
+    async def test_decide_routes_generic_contract_remains_unchanged(self):
+        import inspect
+        from jous_api.route_economics import decide_routes
+        self.assertNotIn("authorized_universe", inspect.signature(decide_routes).parameters)
+        self.assertNotIn("supply_authority", inspect.signature(decide_routes).parameters)
 
 
 if __name__ == "__main__":

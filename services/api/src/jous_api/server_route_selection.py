@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import StrEnum
+import inspect
 from typing import Any, Mapping, Sequence
 
 from jous_supply.registry import (HF_ROUTE, OPENAI_CUSTOMER_DIRECT_ROUTE,
@@ -20,7 +22,24 @@ from .route_economics import (
     _LEGACY_CONTEXT_ADMISSION,
     _LEGACY_ECONOMIC_QUANTITY,
     decide_routes,
+    evaluate_route,
 )
+from .authorized_supply_universe import (
+    AuthorizedSupplyMember,
+    AuthorizedSupplyUniverse,
+    SupplyAuthoritySource,
+    SupplyCandidate,
+    SupplyRouteBinding,
+    SupplyUniverseError,
+)
+from .customer_supply_policy import SupplyAuthority
+
+
+class RouteSelectionMode(StrEnum):
+    """Server-owned selection mode; never accepted as task/request input."""
+
+    NON_AUTO = "NON_AUTO"
+    AUTO = "AUTO"
 
 
 @dataclass(frozen=True)
@@ -30,12 +49,75 @@ class RouteCandidate:
     pricing: PricingVersion | None
     funding_binding: Mapping[str, Any] | None
     provider_binding: Mapping[str, Any] | None = None
+    # These are server-owned route-contract fields. Legacy NON_AUTO callers
+    # may omit them; AUTO rejects incomplete metadata.
+    supply_authority: SupplyAuthority | None = None
+    capability_id: str | None = None
 
 
 @dataclass(frozen=True)
 class RouteSelection:
     candidate: RouteCandidate
     decision: RouteDecision
+
+
+def _single_route_capability(route: RouteVersion) -> str | None:
+    """Carry an exact existing capability only when the route names one."""
+    return route.capabilities[0] if len(route.capabilities) == 1 else None
+
+
+async def _maybe_await(value):
+    return await value if inspect.isawaitable(value) else value
+
+
+def _authorized_candidates(
+    candidates: Sequence[RouteCandidate],
+    universe: AuthorizedSupplyUniverse,
+    authority_source: SupplyAuthoritySource,
+    *,
+    organization_id: str,
+    project_id: str,
+    capability_id: str,
+    logical_model_id: str,
+    required_capabilities: Sequence[str],
+) -> tuple[RouteCandidate, ...]:
+    """Narrow server candidates to exact, current universe members pre-ranking."""
+    if (universe.organization_id, universe.project_id, universe.capability_id,
+            universe.logical_model_id) != (
+            organization_id, project_id, capability_id, logical_model_id):
+        raise SupplyUniverseError("AUTO universe scope does not match selection scope")
+
+    matched: list[tuple[RouteCandidate, AuthorizedSupplyMember]] = []
+    for candidate in candidates:
+        if not isinstance(candidate, RouteCandidate):
+            continue
+        route = candidate.route
+        dispatch_route = candidate.dispatch_route
+        if (not isinstance(candidate.supply_authority, SupplyAuthority)
+                or candidate.capability_id != capability_id
+                or candidate.capability_id not in required_capabilities
+                or candidate.capability_id not in route.capabilities
+                or (route.logical_model_id, route.supplier_id) !=
+                   (logical_model_id, getattr(dispatch_route, "supplier_id", None))
+                or route.route_id != getattr(dispatch_route, "route_id", None)
+                or getattr(dispatch_route, "logical_model_id", None) != logical_model_id):
+            continue
+        binding = SupplyRouteBinding(
+            SupplyCandidate(organization_id, project_id, candidate.capability_id,
+                           route.logical_model_id, route.supplier_id,
+                           candidate.supply_authority),
+            route.route_id, route.version,
+        )
+        exact = [member for member in universe.members if member.route_binding == binding]
+        if len(exact) == 1:
+            matched.append((candidate, exact[0]))
+
+    subset = universe.narrow(tuple(member for _, member in matched))
+    universe.validate_subset(subset)
+    # The digest is only a binding. Recheck against the trusted server source
+    # immediately before passing even one route to the ranking function.
+    universe.validate_current(authority_source)
+    return tuple(candidate for candidate, member in matched if member in subset.members)
 
 
 def _logical_model(logical_model_id: str) -> LogicalModelVersion:
@@ -109,8 +191,15 @@ def _pricing(row: Mapping[str, Any] | None) -> PricingVersion | None:
 class ServerRouteSelector:
     """Evaluates only server-catalog candidates and persisted authority inputs."""
 
-    def __init__(self, candidate_source=None):
+    def __init__(self, candidate_source=None, *, mode: RouteSelectionMode = RouteSelectionMode.NON_AUTO,
+                 authorized_universe_source=None,
+                 supply_authority_source: SupplyAuthoritySource | None = None):
+        if not isinstance(mode, RouteSelectionMode):
+            raise ValueError("Route selection mode must be server-configured")
         self._candidate_source = candidate_source or self._database_candidates
+        self._mode = mode
+        self._authorized_universe_source = authorized_universe_source
+        self._supply_authority_source = supply_authority_source
 
     async def _database_candidates(self, unit, logical_model_id, organization_id, at):
         if logical_model_id != HF_ROUTE.logical_model_id:
@@ -134,6 +223,8 @@ class ServerRouteSelector:
                         "transmission_authorization_id": str(grant.id),
                         "transmission_authorization_version": grant.authorization_version,
                     },
+                    supply_authority=SupplyAuthority.CUSTOMER_AUTHORIZED,
+                    capability_id=_single_route_capability(route),
                 ),)
         pricing_row, funding_rows = await unit.route_economic_inputs(
             HF_ROUTE.route_id, 1, organization_id, at
@@ -143,11 +234,14 @@ class ServerRouteSelector:
         funding = funding_rows[0] if len(funding_rows) == 1 else None
         if funding is None:
             return ()
+        route = _route_version(HF_ROUTE)
         return (RouteCandidate(
             dispatch_route=HF_ROUTE,
-            route=_route_version(HF_ROUTE),
+            route=route,
             pricing=_pricing(pricing_row),
             funding_binding=funding,
+            supply_authority=SupplyAuthority.JOUS_QUALIFIED,
+            capability_id=_single_route_capability(route),
         ),)
 
     async def select(
@@ -164,15 +258,71 @@ class ServerRouteSelector:
         admission_evidence_sha256: bytes | None = None,
         openai_admission_binding: Mapping[str, Any] | None = None,
     ) -> RouteSelection | None:
+        model = _logical_model(logical_model_id)
+        universe = None
+        if self._mode is RouteSelectionMode.AUTO:
+            # The AUTO path is server-selected only. An absent trusted source,
+            # universe, or canonical capability binding blocks before candidate
+            # ranking; request/task fields cannot choose NON_AUTO mode.
+            if (self._authorized_universe_source is None
+                    or self._supply_authority_source is None
+                    or len(model.required_capabilities) != 1):
+                return None
+            project = getattr(unit, "project", None)
+            project_id = getattr(project, "id", None)
+            if project_id is None:
+                return None
+            capability_id = model.required_capabilities[0]
+            try:
+                universe = await _maybe_await(self._authorized_universe_source(
+                    unit, str(organization_id), str(project_id), capability_id,
+                    logical_model_id, decision_time))
+            except Exception:
+                return None
+            if not isinstance(universe, AuthorizedSupplyUniverse):
+                return None
+
         candidates: Sequence[RouteCandidate] = await self._candidate_source(
             unit, logical_model_id, organization_id, decision_time
         )
-        model = _logical_model(logical_model_id)
+        ranking_candidates = candidates
+        if self._mode is RouteSelectionMode.AUTO:
+            try:
+                ranking_candidates = _authorized_candidates(
+                    candidates, universe, self._supply_authority_source,
+                    organization_id=str(organization_id),
+                    project_id=str(project_id), capability_id=capability_id,
+                    logical_model_id=logical_model_id,
+                    required_capabilities=model.required_capabilities,
+                )
+            except Exception:
+                return None
+            if not ranking_candidates:
+                return None
+            # AUTO admits only operational survivors to the economic ranking
+            # seam. evaluate_route is the existing pure gate; route_economics
+            # itself remains unchanged and performs the final deterministic rank.
+            try:
+                ranking_candidates = tuple(
+                    candidate for candidate in ranking_candidates
+                    if evaluate_route(
+                        candidate.route, model, decision_time=decision_time,
+                        input_token_bound=input_token_bound,
+                        output_allowance=output_allowance,
+                        context_admission=context_admission,
+                        economic_quantity=economic_quantity,
+                        pricing=candidate.pricing,
+                    ).operational_eligible
+                )
+            except Exception:
+                return None
+            if not ranking_candidates:
+                return None
         decision = decide_routes(
             model,
-            [candidate.route for candidate in candidates],
+            [candidate.route for candidate in ranking_candidates],
             {candidate.route.route_id: candidate.pricing
-             for candidate in candidates if candidate.pricing is not None},
+             for candidate in ranking_candidates if candidate.pricing is not None},
             decision_time=decision_time,
             input_token_bound=input_token_bound,
             output_allowance=output_allowance,
@@ -183,7 +333,7 @@ class ServerRouteSelector:
         if decision.selected_route_id is None:
             return None
         selected = next(
-            candidate for candidate in candidates
+            candidate for candidate in ranking_candidates
             if candidate.route.route_id == decision.selected_route_id
             and candidate.route.version == decision.selected_route_version
         )
