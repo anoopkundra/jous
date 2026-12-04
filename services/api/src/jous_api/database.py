@@ -195,7 +195,8 @@ async def _validate_foundation(connection, *, state=True, product=False, product
                 runtime_relations = ("'users','organizations','organization_memberships','projects','alembic_version','tasks','executions'"
                                      if product else "'users','organizations','organization_memberships','projects','alembic_version'")
                 if route_economics:
-                    runtime_relations += ",'route_pricing_versions','route_pricing_revocations','route_decisions'"
+                    runtime_relations += (",'route_pricing_versions','route_pricing_revocations','route_decisions'"
+                                          ",'customer_commercial_price_versions','customer_commercial_price_events'")
                 if usage_events:
                     runtime_relations += ",'usage_events'"
                 if economic_ledger:
