@@ -251,6 +251,31 @@ class ServerRouteSelectionTests(unittest.IsolatedAsyncioTestCase):
                          ["route-authorized"])
         self.assertEqual(result.decision.selected_route_id, "route-authorized")
 
+    async def test_auto_selection_retains_exact_member_universe_and_persisted_envelope(self):
+        import json
+        from jous_api.customer_supply_policy import SupplyAuthority
+        item = candidate("route-authorized", supply_authority=SupplyAuthority.JOUS_QUALIFIED)
+        universe, source = authorized_universe((item,))
+        result = await self._auto_select((item,), selector=auto_selector((item,), universe, source))
+        self.assertIsNotNone(result)
+        self.assertEqual(result.mode, RouteSelectionMode.AUTO)
+        self.assertEqual(result.authorized_universe_sha256, universe.binding_sha256)
+        self.assertEqual(result.authorized_member, universe.members[0])
+        task = SimpleNamespace(
+            id="task-1", organization_id="org-1", project_id="project-1",
+            actor_user_id="actor-1", dispatch_claim_id="claim-1",
+            request_parameters={"selection_mode": "AUTO"},
+        )
+        values = decision_insert_values(task, result)
+        snapshot = json.loads(values["decision_snapshot"])
+        envelope = snapshot["auto_continuity"]
+        self.assertEqual(envelope["selection_mode"], "AUTO")
+        self.assertEqual(envelope["logical_model_version"], result.decision.logical_model_version)
+        self.assertEqual(envelope["authorized_universe_sha256"], universe.binding_sha256)
+        self.assertEqual(envelope["member"], universe.members[0].evidence())
+        self.assertEqual(values["snapshot_sha256"], bytes.fromhex(
+            __import__("hashlib").sha256(values["decision_snapshot"].encode()).hexdigest()))
+
     async def test_auto_candidate_absent_or_added_after_universe_never_reaches_ranking(self):
         permitted = candidate("route-authorized")
         added = candidate("route-added", cost="0.00001",

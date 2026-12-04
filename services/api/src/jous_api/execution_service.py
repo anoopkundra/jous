@@ -15,7 +15,7 @@ from .supplier_dispatch import (DispatchAuthorityError, RejectingCredentialResol
                                 AdapterRegistration, SupplierAdapterRegistry,
                                 plan_dispatch, require_credential_match)
 from .economic_dispatch_authorization import DispatchAuthorizationRequest
-from .server_route_selection import ServerRouteSelector
+from .server_route_selection import RouteSelectionMode, ServerRouteSelector
 
 
 class OperationBudget:
@@ -113,6 +113,12 @@ class ExecutionService:
             async with self.store.unit(principal, project_id, execute=True) as unit:
                 old = await unit.existing(data.client_request_id)
                 if old is not None:
+                    try:
+                        persisted_auto = self._task_auto_mode(old.request_parameters)
+                    except ValueError:
+                        raise HTTPException(409,'Request key already used') from None
+                    if persisted_auto is not self._auto_mode():
+                        raise HTTPException(409,'Request key already used')
                     old_route_id = (old.request_parameters.get("route_id")
                                     if isinstance(old.request_parameters, dict) else None)
                     digest = request_hash(data, selected_route_id=old_route_id)
@@ -163,6 +169,8 @@ class ExecutionService:
                     # No fabricated task/selected decision and no downstream
                     # authorization, credential lookup, or supplier dispatch.
                     raise RouteUnavailable('No economically eligible route')
+                if (selected.mode is RouteSelectionMode.AUTO) != self._auto_mode():
+                    raise RouteUnavailable("Server route-selection mode mismatch")
                 route = selected.candidate.dispatch_route
                 self.admission(route)
                 digest = request_hash(data, selected_route_id=route.route_id)
@@ -177,6 +185,8 @@ class ExecutionService:
                         'route_snapshot':asdict(route),'limits':{'context_capacity':32768,'output_allowance':1024,'safety_margin':3277},
                         'execution':{'stream':False,'max_tokens':1024,'temperature':0.7,'enable_thinking':False},
                         'admission_authority': generic_admission}
+                if selected.mode is RouteSelectionMode.AUTO:
+                    parameters['selection_mode'] = RouteSelectionMode.AUTO.value
                 bounded(parameters,8192); bounded(evidence,8192)
                 now = self.clock()
                 values = dict(id=uuid4(),organization_id=unit.project.organization_id, project_id=project_id,
@@ -192,6 +202,12 @@ class ExecutionService:
                 task, inserted = await unit.claim(values)
                 if task is None: raise HTTPException(503,'Task unavailable')
                 if not inserted:
+                    try:
+                        persisted_auto = self._task_auto_mode(task.request_parameters)
+                    except ValueError:
+                        raise HTTPException(409,'Request key already used') from None
+                    if persisted_auto is not self._auto_mode():
+                        raise HTTPException(409,'Request key already used')
                     persisted_route_id = (task.request_parameters.get("route_id")
                                           if isinstance(task.request_parameters, dict) else None)
                     digest = request_hash(data, selected_route_id=persisted_route_id)
@@ -219,7 +235,27 @@ class ExecutionService:
                 dispatch_context = getattr(unit, "dispatch_context", None)
                 decision, authority = ((None, None) if dispatch_context is None
                                        else await dispatch_context(task))
+                task_auto = self._task_auto_mode(task.request_parameters)
+                decision_auto = (decision is not None
+                                 and isinstance(decision.get("auto_continuity"), dict))
+                if task_auto != decision_auto or task_auto != self._auto_mode():
+                    raise DispatchAuthorityError("AUTO task and decision provenance disagree")
+                if (task_auto and decision["auto_continuity"].get("logical_model_version")
+                        != decision.get("logical_model_version")):
+                    raise DispatchAuthorityError("AUTO logical model version mismatch")
                 plan = plan_dispatch(task, decision, authority)
+                validated_auto_member = None
+                if task_auto:
+                    from .auto_dispatch_continuity import validate_dispatch_identity
+                    validated_auto_member = decision.get("auto_member")
+                    if validated_auto_member is None:
+                        raise DispatchAuthorityError("AUTO selected member is unavailable")
+                    validate_dispatch_identity(validated_auto_member, task, decision, plan.route)
+                    validator = getattr(self.route_selector, "validate_dispatch_member", None)
+                    if not callable(validator):
+                        raise DispatchAuthorityError("AUTO current-authority source is unavailable")
+                    # One current-policy/commercial lookup before E1C and credentials.
+                    validator(validated_auto_member, decision.get("logical_model_version"))
                 self.admission(plan.route)
                 if plan.route.route_id == 'openai.gpt-6-2-sol.customer-direct.v1':
                     if decision is None or self.openai_responses_credential_resolver is None:
@@ -398,6 +434,9 @@ class ExecutionService:
         if plan.route.route_id == 'openai.gpt-6-2-sol.customer-direct.v1':
             # Use the exact server-reassembled inputs whose digest was E1C-authorized.
             system, user = openai_system, openai_user
+        if validated_auto_member is not None:
+            from .auto_dispatch_continuity import assert_final_dispatch_identity
+            assert_final_dispatch_identity(validated_auto_member, task, decision, plan.route)
         request = ExecutionRequest(system,user,deadline,
             route_id=plan.route.route_id, supplier_id=plan.route.supplier_id,
             supplier_native_model_id=plan.route.supplier_native_model_id,
@@ -423,6 +462,19 @@ class ExecutionService:
         result, usage_event_id = await self._finalize(principal,project_id,task_id,outcome,operation_end)
         return SubmissionResult(result,202 if result['status']=='claimed' else 201,
                                 economic_usage_event_id=usage_event_id)
+
+    def _auto_mode(self):
+        return getattr(self.route_selector, "mode", RouteSelectionMode.NON_AUTO) is RouteSelectionMode.AUTO
+
+    @staticmethod
+    def _task_auto_mode(parameters):
+        if not isinstance(parameters, dict):
+            raise ValueError("Task provenance is malformed")
+        if "selection_mode" not in parameters:
+            return False
+        if parameters.get("selection_mode") != RouteSelectionMode.AUTO.value:
+            raise ValueError("Task selection mode is invalid")
+        return True
 
     async def _finalize(self,principal,project_id,task_id,outcome,operation_end):
         self.remaining(operation_end)

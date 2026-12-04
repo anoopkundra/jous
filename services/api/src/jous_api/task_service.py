@@ -3,7 +3,6 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from uuid import uuid4
 import hashlib
-import json
 from sqlalchemy import select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from fastapi import HTTPException
@@ -215,14 +214,15 @@ class SQLUnit:
             return None, None
         try:
             snapshot_text = row["decision_snapshot"]
-            snapshot = json.loads(snapshot_text)
-            if hashlib.sha256(snapshot_text.encode("utf-8")).digest() != bytes(row["snapshot_sha256"]):
-                return None, None
+            from .auto_dispatch_continuity import verify_snapshot_digest
+            snapshot = verify_snapshot_digest(snapshot_text, row["snapshot_sha256"])
             task_evidence = task.request_parameters.get("admission_authority")
             task_digest = None if task_evidence is None else task_evidence.get("evidence_sha256")
             decision_digest = snapshot.get("admission_evidence_sha256")
             if (task_digest is None) != (decision_digest is None) or task_digest != decision_digest:
                 return None, None
+            from .auto_dispatch_continuity import validate_provenance
+            auto_provenance = validate_provenance(task.request_parameters, snapshot)
         except (AttributeError, TypeError, ValueError, UnicodeError):
             return None, None
         decision = {name: row[name] for name in (
@@ -231,6 +231,9 @@ class SQLUnit:
             "pricing_version_id","funding_authority_id","funding_authority_version","funding_authority_digest")}
         decision.update({name: row[name] for name in (
             "pricing_authority_id","pricing_route_id","pricing_route_version","pricing_status","pricing_is_revoked")})
+        if auto_provenance is not None:
+            decision["auto_continuity"] = auto_provenance[0]
+            decision["auto_member"] = auto_provenance[1]
         authority = None
         if row["funding_authority_id"] is not None:
             authority = {

@@ -109,6 +109,7 @@ def validate_claim(values):
         'route_snapshot':snapshot(),'limits':{'context_capacity':32768,'output_allowance':1024,'safety_margin':3277},
         'execution':{'stream':False,'max_tokens':1024,'temperature':0.7,'enable_thinking':False},
         'admission_authority': generic}
+    expected = _server_selection_mode(expected, params)
     if canonical(params) != canonical(expected): raise ValueError('Invalid admission evidence')
     n=values['input_token_upper_bound']
     evidence = {'schema_version':1,'asset_revision':REVISION,'asset_hashes':HASHES,'method':'LOCAL_PROVISIONAL',
@@ -131,6 +132,16 @@ def validate_claim(values):
     if values['prompt'] != values['context_package']['snapshot']['prompt'] or hashlib.sha256(canonical(request)).digest()!=values['request_sha256']:
         raise ValueError('Invalid request binding')
     bounded(params,8192); bounded(evidence,8192)
+
+
+def _server_selection_mode(expected, params):
+    """Accept only the optional marker added by server composition for AUTO."""
+    if 'selection_mode' not in params:
+        return expected
+    if params.get('selection_mode') != 'AUTO':
+        raise ValueError('Invalid server selection mode')
+    expected['selection_mode'] = 'AUTO'
+    return expected
 
 
 def _validate_openai_claim(values, params, context_digest, system, user):
@@ -202,6 +213,7 @@ def _validate_openai_claim(values, params, context_digest, system, user):
                       'max_output_tokens': route.output_allowance},
         'admission_authority': generic,
     }
+    expected_params = _server_selection_mode(expected_params, params)
     if canonical(params) != canonical(expected_params):
         raise ValueError('Invalid OpenAI task parameters')
     if (values.get('input_token_upper_bound') != count

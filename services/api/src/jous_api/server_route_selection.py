@@ -59,6 +59,19 @@ class RouteCandidate:
 class RouteSelection:
     candidate: RouteCandidate
     decision: RouteDecision
+    mode: RouteSelectionMode = RouteSelectionMode.NON_AUTO
+    authorized_universe_sha256: str | None = None
+    authorized_member: AuthorizedSupplyMember | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.mode, RouteSelectionMode):
+            raise ValueError("Unknown server route-selection mode")
+        if self.mode is RouteSelectionMode.AUTO:
+            if (not isinstance(self.authorized_member, AuthorizedSupplyMember)
+                    or not isinstance(self.authorized_universe_sha256, str)):
+                raise ValueError("AUTO selection requires its exact authorized member")
+        elif self.authorized_member is not None or self.authorized_universe_sha256 is not None:
+            raise ValueError("NON_AUTO selection cannot carry AUTO authority")
 
 
 def _single_route_capability(route: RouteVersion) -> str | None:
@@ -80,7 +93,7 @@ def _authorized_candidates(
     capability_id: str,
     logical_model_id: str,
     required_capabilities: Sequence[str],
-) -> tuple[RouteCandidate, ...]:
+) -> tuple[tuple[RouteCandidate, AuthorizedSupplyMember], ...]:
     """Narrow server candidates to exact, current universe members pre-ranking."""
     if (universe.organization_id, universe.project_id, universe.capability_id,
             universe.logical_model_id) != (
@@ -117,7 +130,7 @@ def _authorized_candidates(
     # The digest is only a binding. Recheck against the trusted server source
     # immediately before passing even one route to the ranking function.
     universe.validate_current(authority_source)
-    return tuple(candidate for candidate, member in matched if member in subset.members)
+    return tuple((candidate, member) for candidate, member in matched if member in subset.members)
 
 
 def _logical_model(logical_model_id: str) -> LogicalModelVersion:
@@ -200,6 +213,32 @@ class ServerRouteSelector:
         self._mode = mode
         self._authorized_universe_source = authorized_universe_source
         self._supply_authority_source = supply_authority_source
+
+    @property
+    def mode(self) -> RouteSelectionMode:
+        return self._mode
+
+    def validate_dispatch_member(
+        self, member: AuthorizedSupplyMember, logical_model_version: int | None = None,
+    ) -> None:
+        """Revalidate one persisted AUTO member against trusted server authority."""
+        if self._mode is not RouteSelectionMode.AUTO or self._supply_authority_source is None:
+            raise SupplyUniverseError("AUTO current authority is unavailable")
+        if not isinstance(member, AuthorizedSupplyMember):
+            raise SupplyUniverseError("AUTO dispatch member is invalid")
+        model = _logical_model(member.logical_model_id)
+        if (member.capability_id not in model.required_capabilities
+                or (logical_model_version is not None
+                    and logical_model_version != model.version)):
+            raise SupplyUniverseError("AUTO dispatch capability is unsupported")
+        # Build through the frozen AUTO.1A/B-1 evaluator so current evidence is
+        # re-derived by the trusted source and compared as the exact member.
+        try:
+            current = AuthorizedSupplyUniverse.build((member.route_binding,), self._supply_authority_source)
+        except Exception:
+            raise SupplyUniverseError("AUTO dispatch authority is unavailable") from None
+        if current.members != (member,):
+            raise SupplyUniverseError("AUTO dispatch authority is stale or changed")
 
     async def _database_candidates(self, unit, logical_model_id, organization_id, at):
         if logical_model_id != HF_ROUTE.logical_model_id:
@@ -286,15 +325,17 @@ class ServerRouteSelector:
             unit, logical_model_id, organization_id, decision_time
         )
         ranking_candidates = candidates
+        authorized_matches: tuple[tuple[RouteCandidate, AuthorizedSupplyMember], ...] = ()
         if self._mode is RouteSelectionMode.AUTO:
             try:
-                ranking_candidates = _authorized_candidates(
+                authorized_matches = _authorized_candidates(
                     candidates, universe, self._supply_authority_source,
                     organization_id=str(organization_id),
                     project_id=str(project_id), capability_id=capability_id,
                     logical_model_id=logical_model_id,
                     required_capabilities=model.required_capabilities,
                 )
+                ranking_candidates = tuple(candidate for candidate, _ in authorized_matches)
             except Exception:
                 return None
             if not ranking_candidates:
@@ -348,7 +389,18 @@ class ServerRouteSelector:
                     "organization_id", "connection_id", "credential_version",
                     "transmission_authorization_id", "transmission_authorization_version")):
                 return None
-        return RouteSelection(selected, decision)
+        selected_member = None
+        if self._mode is RouteSelectionMode.AUTO:
+            selected_members = [member for candidate, member in authorized_matches
+                                if candidate is selected]
+            if len(selected_members) != 1 or universe is None:
+                return None
+            selected_member = selected_members[0]
+        return RouteSelection(
+            selected, decision, self._mode,
+            None if universe is None else universe.binding_sha256,
+            selected_member,
+        )
 
 
 def decision_insert_values(task: Any, selection: RouteSelection) -> dict[str, Any]:
@@ -369,6 +421,28 @@ def decision_insert_values(task: Any, selection: RouteSelection) -> dict[str, An
     if task_admission_digest != decision_admission_digest:
         raise ValueError("Route decision admission evidence mismatch")
     snapshot, digest = decision.snapshot_evidence()
+    if selection.mode is RouteSelectionMode.AUTO:
+        from .auto_dispatch_continuity import build_auto_envelope, canonical_snapshot_with_auto
+        params = task_parameters if isinstance(task_parameters, dict) else {}
+        if params.get("selection_mode") != RouteSelectionMode.AUTO.value:
+            raise ValueError("AUTO task provenance is missing")
+        member = selection.authorized_member
+        if (member is None
+                or (member.organization_id, member.project_id, member.logical_model_id,
+                    member.supplier_id, member.supply_authority, member.capability_id,
+                    member.route_id, member.route_version) != (
+                    str(task.organization_id), str(task.project_id),
+                    candidate.route.logical_model_id, candidate.route.supplier_id,
+                    candidate.supply_authority, candidate.capability_id,
+                    decision.selected_route_id, decision.selected_route_version)):
+            raise ValueError("AUTO selected member does not match server candidate")
+        envelope = build_auto_envelope(
+            selection.authorized_universe_sha256, member,
+            decision.logical_model_version,
+        )
+        snapshot, digest = canonical_snapshot_with_auto(snapshot, envelope)
+    elif isinstance(task_parameters, dict) and task_parameters.get("selection_mode") is not None:
+        raise ValueError("NON_AUTO task cannot carry AUTO provenance")
     return {
         "task_id": task.id,
         "organization_id": task.organization_id,

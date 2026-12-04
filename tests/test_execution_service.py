@@ -1,6 +1,7 @@
 """In-memory lifecycle tests. No SQL, provider sockets or operational admission."""
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -127,6 +128,108 @@ def fake_economic_components():
     return Resolver(),Authorizer()
 
 
+async def auto_execution_fixture(*, deny_dispatch_authority=False):
+    """Build server-owned AUTO fixtures; all collaborators are in-memory fakes."""
+    from jous_api.authorized_supply_universe import (
+        AuthorizedSupplyUniverse, CurrentSupplyEvidence, SupplyRouteBinding,
+    )
+    from jous_api.customer_supply_policy import (
+        CommercialEligibilityEvidence, CommercialEligibilityStatus,
+        CustomerSupplyPolicy, PolicyStatus, SupplyAuthority, SupplyCandidate,
+        evaluate_customer_supply,
+    )
+    from jous_api.server_route_selection import RouteSelectionMode, ServerRouteSelector
+    store = Store()
+    events = store.events
+    raw = await store.server_route_candidates(
+        HF_ROUTE.logical_model_id, store.project.organization_id, datetime.now(timezone.utc))
+    candidate = replace(raw[0], supply_authority=SupplyAuthority.JOUS_QUALIFIED,
+                        capability_id="text_generation")
+    identity = SupplyCandidate(str(store.project.organization_id), str(store.project.id),
+                               "text_generation", HF_ROUTE.logical_model_id,
+                               HF_ROUTE.supplier_id, SupplyAuthority.JOUS_QUALIFIED)
+    binding = SupplyRouteBinding(identity, HF_ROUTE.route_id, 1)
+    policy = CustomerSupplyPolicy("policy-1", 1, identity.organization_id,
+        identity.project_id, identity.capability_id, PolicyStatus.ACTIVE,
+        (SupplyAuthority.JOUS_QUALIFIED,))
+    commercial = CommercialEligibilityEvidence.for_candidate(
+        identity, evidence_id="commercial-1", authority_id="commercial-authority",
+        version=1, status=CommercialEligibilityStatus.ELIGIBLE)
+    eligibility = evaluate_customer_supply(identity, policy, commercial)
+    evidence = CurrentSupplyEvidence("authority-source", 1, eligibility.candidate_sha256,
+                                     policy, commercial, eligibility)
+    initial_source = SimpleNamespace(resolve_current=lambda current: evidence if current == identity else None)
+    universe = AuthorizedSupplyUniverse.build((binding,), initial_source)
+    source_calls = []
+    def resolve_current(current):
+        source_calls.append(current)
+        events.append("current_authority")
+        if deny_dispatch_authority and len(source_calls) > 1:
+            return None
+        return evidence if current == identity else None
+    current_source = SimpleNamespace(resolve_current=resolve_current)
+
+    async def candidate_source(unit, model_id, organization_id, at):
+        rows = await unit.server_route_candidates(model_id, organization_id, at)
+        return (replace(rows[0], supply_authority=SupplyAuthority.JOUS_QUALIFIED,
+                        capability_id="text_generation"),)
+    async def universe_source(*args):
+        return universe
+    selector = ServerRouteSelector(candidate_source, mode=RouteSelectionMode.AUTO,
+        authorized_universe_source=universe_source, supply_authority_source=current_source)
+
+    async def persist(task, selection):
+        from jous_api.server_route_selection import decision_insert_values
+        from jous_api.auto_dispatch_continuity import validate_provenance
+        values = decision_insert_values(task, selection)
+        snapshot = __import__("json").loads(values["decision_snapshot"])
+        envelope, member = validate_provenance(task.request_parameters, snapshot)
+        store.decision = {
+            "task_id": task.id, "organization_id": task.organization_id,
+            "project_id": task.project_id, "actor_user_id": task.actor_user_id,
+            "dispatch_claim_id": task.dispatch_claim_id,
+            "logical_model_id": values["logical_model_id"],
+            "logical_model_version": values["logical_model_version"],
+            "selected_route_id": values["selected_route_id"],
+            "selected_route_version": values["selected_route_version"],
+            "pricing_version_id": values["pricing_version_id"],
+            "pricing_authority_id": values["pricing_version_id"],
+            "pricing_route_id": values["selected_route_id"],
+            "pricing_route_version": values["selected_route_version"],
+            "pricing_status": "approved", "pricing_is_revoked": False,
+            "funding_authority_id": values["funding_authority_id"],
+            "funding_authority_version": values["funding_authority_version"],
+            "funding_authority_digest": values["funding_authority_digest"],
+            "auto_continuity": envelope, "auto_member": member,
+        }
+        events.append("persist")
+    store.persist_route_decision = persist
+    async def dispatch_context(task):
+        events.append("reload")
+        return store.decision, store.funding_authority
+    store.dispatch_context = dispatch_context
+
+    class Authorizer:
+        async def authorize(self, request):
+            events.append("e1c")
+            return DispatchAuthorization(True, "authorized", "ACCOUNT_A", request.route_id,
+                request.route_version, request.supplier_id, request.underlying_provider)
+    class Resolver:
+        async def resolve(self, authority):
+            events.append("credential")
+            from jous_supply.contracts import ResolvedSupplierCredential
+            return ResolvedSupplierCredential("ACCOUNT_A", HF_ROUTE.supplier_id,
+                HF_ROUTE.underlying_provider, "fake-only-secret")
+    async def execute(request, credential=None):
+        events.append("provider")
+        return Outcome("succeeded", response_text="synthetic", usage_status="unavailable",
+                       credential_authority_ref=credential.credential_authority_ref)
+    service = ExecutionService(store, SimpleNamespace(execute=AsyncMock(side_effect=execute)),
+        route_selector=selector, credential_resolver=Resolver(), economic_authorizer=Authorizer(),
+        admission=lambda route: None)
+    return service, store, events, source_calls
+
+
 class LifecycleTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.store=Store()
@@ -144,6 +247,55 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['execution']['response_text'],'Actual mock result')
         self.assertEqual(len(self.store.rows),1);self.assertEqual(len(self.store.outcomes),1)
         self.assertNotIn('organization_id',result);self.assertNotIn('provider_response_id',result['execution'])
+
+    async def test_auto_dispatch_revalidates_once_before_e1c_credentials_and_provider(self):
+        service, store, events, source_calls = await auto_execution_fixture()
+        result = await service.submit('mapped', store.project.id, data())
+        self.assertEqual(result['execution']['response_text'], 'synthetic')
+        dispatch_check = events.index('current_authority', events.index('persist') + 1)
+        self.assertLess(dispatch_check, events.index('e1c'))
+        self.assertLess(events.index('e1c'), events.index('credential'))
+        self.assertLess(events.index('credential'), events.index('provider'))
+        self.assertEqual(len(source_calls), 2)  # selection validation plus one dispatch revalidation
+        self.assertEqual(sum(event == 'current_authority' for event in events[dispatch_check:]), 1)
+
+    async def test_auto_currentness_failure_stops_before_e1c_credential_and_provider(self):
+        service, store, events, source_calls = await auto_execution_fixture(deny_dispatch_authority=True)
+        result = await service.submit('mapped', store.project.id, data())
+        self.assertEqual(result['execution']['status'], 'known_error')
+        self.assertEqual(len(source_calls), 2)
+        self.assertNotIn('e1c', events)
+        self.assertNotIn('credential', events)
+        self.assertNotIn('provider', events)
+
+    async def test_auto_marker_without_persisted_envelope_denies_before_e1c(self):
+        service, store, events, _ = await auto_execution_fixture()
+        persisted = store.dispatch_context
+        async def missing_envelope(task):
+            decision, authority = await persisted(task)
+            decision = dict(decision)
+            decision.pop('auto_continuity')
+            return decision, authority
+        store.dispatch_context = missing_envelope
+        result = await service.submit('mapped', store.project.id, data())
+        self.assertEqual(result['execution']['status'], 'known_error')
+        self.assertNotIn('e1c', events)
+        self.assertNotIn('credential', events)
+        self.assertNotIn('provider', events)
+
+    async def test_duplicate_request_cannot_cross_auto_non_auto_boundary(self):
+        service, store, _, _ = await auto_execution_fixture()
+        request = data()
+        await service.submit('mapped', store.project.id, request)
+        legacy_service = ExecutionService(store, self.adapter, credential_resolver=self.service.credential_resolver,
+            economic_authorizer=self.service.economic_authorizer, admission=lambda route: None)
+        with self.assertRaises(HTTPException) as caught:
+            await legacy_service.submit('mapped', store.project.id, request)
+        self.assertEqual(caught.exception.status_code, 409)
+
+    async def test_client_task_dto_cannot_supply_auto_provenance(self):
+        with self.assertRaises(ValueError):
+            SubmitTask.model_validate({**data().model_dump(), 'selection_mode': 'AUTO'})
 
     async def test_post_execution_economics_runs_after_finalization_and_transaction_close(self):
         usage_event_id=uuid4();events=[]
