@@ -128,7 +128,8 @@ def fake_economic_components():
     return Resolver(),Authorizer()
 
 
-async def auto_execution_fixture(*, deny_dispatch_authority=False):
+async def auto_execution_fixture(*, deny_dispatch_authority=False,
+                                 commercial_authority_available=True):
     """Build server-owned AUTO fixtures; all collaborators are in-memory fakes."""
     from jous_api.authorized_supply_universe import (
         AuthorizedSupplyUniverse, CurrentSupplyEvidence, SupplyRouteBinding,
@@ -139,6 +140,10 @@ async def auto_execution_fixture(*, deny_dispatch_authority=False):
         evaluate_customer_supply,
     )
     from jous_api.server_route_selection import RouteSelectionMode, ServerRouteSelector
+    from jous_api.customer_commercial_price_authority import (
+        CommercialAuthorityKind, CommercialEvidenceType,
+        CustomerCommercialPriceVersion, PriceIdentity,
+    )
     store = Store()
     events = store.events
     raw = await store.server_route_candidates(
@@ -175,8 +180,48 @@ async def auto_execution_fixture(*, deny_dispatch_authority=False):
                         capability_id="text_generation"),)
     async def universe_source(*args):
         return universe
+    async def commercial_price_source(unit, selected_candidate, member, at):
+        from decimal import Decimal
+        events.append("commercial_price")
+        if not commercial_authority_available:
+            return (), ()
+        route = selected_candidate.route
+        version = CustomerCommercialPriceVersion(
+            identity=PriceIdentity(
+                authority_id="execution-test-jous-offer", version=1,
+                organization_id=member.organization_id, project_id=member.project_id,
+                logical_model_id=member.logical_model_id,
+                logical_model_version=route.logical_model_version,
+                supplier_id=member.supplier_id, route_id=member.route_id,
+                route_version=member.route_version,
+                supply_authority=member.supply_authority.value,
+                authority_kind=CommercialAuthorityKind.JOUS_CUSTOMER_OFFER,
+            ),
+            service_tier=route.service_tier,
+            billing_basis="token_linear_customer_price_v1",
+            currency="USD",
+            input_rate_per_million=Decimal("0.08"),
+            output_rate_per_million=Decimal("0.28"),
+            cached_input_rate_per_million=None,
+            request_fee_usd=None,
+            request_fee_applicable=False,
+            fee_basis_verified=True,
+            source_id="execution-test-commercial-source",
+            source_version="fixture-v1",
+            evidence_reference="execution-test-approved-offer",
+            evidence_digest="a" * 64,
+            evidence_type=CommercialEvidenceType.JOUS_APPROVED_OFFER,
+            approved=True,
+            approved_by="server-owned-test-fixture",
+            approved_at=at - timedelta(days=2),
+            effective_from=at - timedelta(days=1),
+            created_at=at - timedelta(days=1),
+            valid_until=at + timedelta(days=1),
+        )
+        return (version,), ()
     selector = ServerRouteSelector(candidate_source, mode=RouteSelectionMode.AUTO,
-        authorized_universe_source=universe_source, supply_authority_source=current_source)
+        authorized_universe_source=universe_source, supply_authority_source=current_source,
+        commercial_price_source=commercial_price_source)
 
     async def persist(task, selection):
         from jous_api.server_route_selection import decision_insert_values
@@ -200,6 +245,12 @@ async def auto_execution_fixture(*, deny_dispatch_authority=False):
             "funding_authority_id": values["funding_authority_id"],
             "funding_authority_version": values["funding_authority_version"],
             "funding_authority_digest": values["funding_authority_digest"],
+            "decision_snapshot": values["decision_snapshot"],
+            "snapshot_sha256": values["snapshot_sha256"],
+            "customer_price_authority_id": values["customer_price_authority_id"],
+            "customer_price_authority_version": values["customer_price_authority_version"],
+            "customer_price_authority_digest": values["customer_price_authority_digest"],
+            "customer_effective_cost_usd": values["customer_effective_cost_usd"],
             "auto_continuity": envelope, "auto_member": member,
         }
         events.append("persist")
@@ -258,6 +309,19 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(events.index('credential'), events.index('provider'))
         self.assertEqual(len(source_calls), 2)  # selection validation plus one dispatch revalidation
         self.assertEqual(sum(event == 'current_authority' for event in events[dispatch_check:]), 1)
+        self.assertLess(events.index('commercial_price'), events.index('persist'))
+
+    async def test_auto_without_commercial_price_authority_fails_before_e1c_credentials_and_provider(self):
+        service, store, events, _ = await auto_execution_fixture(
+            commercial_authority_available=False)
+        with self.assertRaises(HTTPException) as caught:
+            await service.submit('mapped', store.project.id, data())
+        self.assertEqual(caught.exception.status_code, 503)
+        self.assertIn('commercial_price', events)
+        self.assertNotIn('persist', events)
+        self.assertNotIn('e1c', events)
+        self.assertNotIn('credential', events)
+        self.assertNotIn('provider', events)
 
     async def test_auto_currentness_failure_stops_before_e1c_credential_and_provider(self):
         service, store, events, source_calls = await auto_execution_fixture(deny_dispatch_authority=True)

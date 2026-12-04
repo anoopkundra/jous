@@ -11,7 +11,7 @@ from decimal import Decimal, InvalidOperation, localcontext
 from enum import Enum
 import hashlib
 import json
-from typing import Iterable
+from typing import Any, Iterable
 
 
 class PriceAuthorityError(ValueError):
@@ -220,6 +220,60 @@ class CustomerCommercialPriceVersion:
             if self.request_fee_applicable:
                 amount += self.request_fee_usd
             return amount
+
+
+@dataclass(frozen=True)
+class AuthorizedCEPCCandidate:
+    """Internal join of an already-authorized member, route and customer price."""
+
+    authorized_member: Any
+    route_candidate: Any
+    supplier_pricing_version_id: str
+    supplier_estimated_cost_usd: Decimal
+    price_authority: CustomerCommercialPriceVersion
+    customer_effective_cost_usd: Decimal
+    currency: str = "USD"
+
+    def __post_init__(self) -> None:
+        member, candidate, authority = self.authorized_member, self.route_candidate, self.price_authority
+        if not hasattr(member, "binding_sha256") or not hasattr(candidate, "route"):
+            raise PriceAuthorityError("authorized CEPC candidate requires exact server objects")
+        route, identity = candidate.route, authority.identity
+        if (member.organization_id, member.project_id, member.logical_model_id, member.supplier_id,
+            member.supply_authority.value, member.route_id, member.route_version) != (
+            identity.organization_id, identity.project_id, identity.logical_model_id,
+            identity.supplier_id, identity.supply_authority, identity.route_id, identity.route_version):
+            raise PriceAuthorityError("commercial price does not match exact authorized member")
+        if (route.route_id, route.version, route.supplier_id, route.logical_model_id,
+            route.logical_model_version, candidate.supply_authority.value) != (
+            identity.route_id, identity.route_version, identity.supplier_id, identity.logical_model_id,
+            identity.logical_model_version, identity.supply_authority):
+            raise PriceAuthorityError("commercial price does not match exact route candidate")
+        if (candidate.pricing is None or
+                candidate.pricing.route_id != route.route_id or
+                candidate.pricing.route_version != route.version):
+            raise PriceAuthorityError("supplier price prerequisite is missing or mismatched")
+        if (not isinstance(self.supplier_pricing_version_id, str)
+                or self.supplier_pricing_version_id != candidate.pricing.pricing_version_id):
+            raise PriceAuthorityError("supplier pricing identity mismatch")
+        object.__setattr__(self, "supplier_estimated_cost_usd", _decision_money(
+            self.supplier_estimated_cost_usd, "supplier estimate"))
+        object.__setattr__(self, "customer_effective_cost_usd", _decision_money(
+            self.customer_effective_cost_usd, "customer effective cost"))
+        if self.currency != "USD":
+            raise PriceAuthorityError("AUTO CEPC currency must be USD")
+
+
+def _decision_money(value: Decimal | str | int, field: str) -> Decimal:
+    if isinstance(value, (bool, float)):
+        raise PriceAuthorityError(f"{field} must use exact Decimal arithmetic")
+    try:
+        amount = value if isinstance(value, Decimal) else Decimal(value)
+    except (InvalidOperation, TypeError, ValueError):
+        raise PriceAuthorityError(f"invalid {field}") from None
+    if not amount.is_finite() or amount < 0 or amount.adjusted() >= 20 or max(0, -amount.as_tuple().exponent) > 18:
+        raise PriceAuthorityError(f"{field} exceeds RouteDecision numeric(38,18)")
+    return amount
 
 
 @dataclass(frozen=True)

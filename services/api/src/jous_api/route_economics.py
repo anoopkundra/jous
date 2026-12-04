@@ -50,7 +50,17 @@ class ReasonCode(StrEnum):
     ELIGIBLE = "ELIGIBLE"
     LOWEST_EFFECTIVE_COST = "LOWEST_EFFECTIVE_COST"
     TIE_BREAK_ROUTE_ID = "TIE_BREAK_ROUTE_ID"
+    TIE_BREAK_STABLE_ROUTE_IDENTITY = "TIE_BREAK_STABLE_ROUTE_IDENTITY"
     NO_ELIGIBLE_ROUTE = "NO_ELIGIBLE_ROUTE"
+    CUSTOMER_CEPC_UNAVAILABLE = "CUSTOMER_CEPC_UNAVAILABLE"
+    CUSTOMER_CEPC_AMBIGUOUS = "CUSTOMER_CEPC_AMBIGUOUS"
+    CUSTOMER_CEPC_UNSUPPORTED = "CUSTOMER_CEPC_UNSUPPORTED"
+    CUSTOMER_CEPC_INVALID = "CUSTOMER_CEPC_INVALID"
+
+
+class EconomicObjective(StrEnum):
+    SUPPLIER_ESTIMATED_COST_V1 = "SUPPLIER_ESTIMATED_COST_V1"
+    CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1 = "CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1"
 
 
 def _identifier(value: str, field: str) -> str:
@@ -309,9 +319,19 @@ class RouteEvaluation:
     operational_reason_codes: tuple[str, ...]
     economic_reason_codes: tuple[str, ...]
     economic_rank: int | None = None
+    ranking_cost: Decimal | None = None
+    customer_price_authority_id: str | None = None
+    customer_price_authority_version: int | None = None
+    customer_price_authority_digest: str | None = None
+    customer_authority_kind: str | None = None
+    authorized_member_digest: str | None = None
+    supplier_id: str = "unknown"
+    customer_cepc_missing: bool = False
+    customer_cepc_reason_code: str | None = None
 
     def __post_init__(self):
         _identifier(self.route_id, "route id")
+        _identifier(self.supplier_id, "supplier id")
         if type(self.route_version) is not int or not 1 <= self.route_version <= MAX_TOKEN_COUNT:
             raise ContractError("Invalid route evaluation version")
         if self.pricing_version_id is not None:
@@ -337,10 +357,50 @@ class RouteEvaluation:
             if len(set(codes)) != len(codes):
                 raise ContractError("Duplicate route reason code")
             object.__setattr__(self, field, codes)
-        if self.economic_eligible != (self.estimated_cost is not None and self.pricing_version_id is not None):
+        if type(self.customer_cepc_missing) is not bool:
+            raise ContractError("Invalid CEPC eligibility state")
+        has_supplier_economics = self.estimated_cost is not None and self.pricing_version_id is not None
+        if self.customer_cepc_missing:
+            if (self.economic_eligible or not has_supplier_economics
+                    or not any(code.startswith("CUSTOMER_CEPC_") for code in self.economic_reason_codes)
+                    or self.customer_cepc_reason_code is None):
+                raise ContractError("Missing CEPC must remain distinct from supplier economics")
+        elif self.customer_cepc_reason_code is not None:
+            raise ContractError("CEPC exclusion reason requires economic exclusion state")
+        elif self.economic_eligible != has_supplier_economics:
             raise ContractError("Economic eligibility requires a price and exact estimate")
         if self.economic_rank is not None and (type(self.economic_rank) is not int or not 1 <= self.economic_rank <= MAX_CANDIDATES):
             raise ContractError("Invalid economic rank")
+        if self.ranking_cost is not None:
+            object.__setattr__(self, "ranking_cost", _decimal(
+                self.ranking_cost, "ranking cost", max_scale=None, max_precision=50, max_integer_digits=None))
+        binding = (self.customer_price_authority_id, self.customer_price_authority_version,
+                   self.customer_price_authority_digest)
+        if any(value is not None for value in binding):
+            if (not isinstance(self.customer_price_authority_id, str) or not self.customer_price_authority_id
+                    or type(self.customer_price_authority_version) is not int
+                    or self.customer_price_authority_version < 1
+                    or not isinstance(self.customer_price_authority_digest, str)
+                    or len(self.customer_price_authority_digest) != 64
+                    or any(c not in "0123456789abcdef" for c in self.customer_price_authority_digest)
+                    or self.customer_authority_kind not in {"CUSTOMER_PROVIDER_TERMS", "JOUS_CUSTOMER_OFFER"}
+                    or not isinstance(self.authorized_member_digest, str)
+                    or len(self.authorized_member_digest) != 64
+                    or any(c not in "0123456789abcdef" for c in self.authorized_member_digest)):
+                raise ContractError("Incomplete AUTO CEPC evidence binding")
+            if self.customer_authority_kind not in {"CUSTOMER_PROVIDER_TERMS", "JOUS_CUSTOMER_OFFER"}:
+                raise ContractError("Missing AUTO commercial authority kind")
+        elif self.customer_authority_kind is not None and self.customer_authority_kind not in {
+                "CUSTOMER_PROVIDER_TERMS", "JOUS_CUSTOMER_OFFER"}:
+            raise ContractError("Unknown AUTO commercial authority kind")
+        if self.authorized_member_digest is not None and (
+                not isinstance(self.authorized_member_digest, str) or len(self.authorized_member_digest) != 64
+                or any(c not in "0123456789abcdef" for c in self.authorized_member_digest)):
+            raise ContractError("Invalid authorized-member digest")
+        if self.customer_cepc_reason_code is not None and self.customer_cepc_reason_code not in {
+                ReasonCode.CUSTOMER_CEPC_UNAVAILABLE.value, ReasonCode.CUSTOMER_CEPC_AMBIGUOUS.value,
+                ReasonCode.CUSTOMER_CEPC_UNSUPPORTED.value, ReasonCode.CUSTOMER_CEPC_INVALID.value}:
+            raise ContractError("Invalid CEPC exclusion reason")
 
     @property
     def reason_codes(self) -> tuple[str, ...]:
@@ -364,10 +424,16 @@ class RouteDecision:
     candidate_evaluations: tuple[RouteEvaluation, ...]
     selection_rationale: tuple[str, ...]
     admission_evidence_sha256: bytes | None = None
+    objective: EconomicObjective = EconomicObjective.SUPPLIER_ESTIMATED_COST_V1
+    customer_effective_cost_usd: Decimal | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "decision_time", _aware(self.decision_time, "decision time"))
         candidates = tuple(self.candidate_evaluations)
+        if self.objective is EconomicObjective.SUPPLIER_ESTIMATED_COST_V1:
+            candidates = tuple(replace(item, ranking_cost=item.estimated_cost)
+                               if item.ranking_cost is None and item.estimated_cost is not None else item
+                               for item in candidates)
         if any(not isinstance(item, RouteEvaluation) for item in candidates):
             raise ContractError("Invalid candidate evaluation")
         if len({(item.route_id, item.route_version) for item in candidates}) != len(candidates):
@@ -393,12 +459,15 @@ class RouteDecision:
             raise ContractError("Invalid admission evidence binding")
         if self.currency != USD:
             raise ContractError("V1.3A supports USD only")
+        if not isinstance(self.objective, EconomicObjective):
+            raise ContractError("Unknown economic objective")
         if len(self.candidate_evaluations) > MAX_CANDIDATES:
             raise ContractError("Candidate evidence exceeds limit")
         allowed_rationale = {
             ReasonCode.NO_ELIGIBLE_ROUTE.value,
             ReasonCode.LOWEST_EFFECTIVE_COST.value,
             ReasonCode.TIE_BREAK_ROUTE_ID.value,
+            ReasonCode.TIE_BREAK_STABLE_ROUTE_IDENTITY.value,
             ReasonCode.ELIGIBLE.value,
         }
         if len(self.selection_rationale) > 4 or any(code not in allowed_rationale for code in self.selection_rationale):
@@ -410,9 +479,36 @@ class RouteDecision:
                 _decimal(self.estimated_cost, "estimated cost", max_scale=None, max_precision=50,
                          max_integer_digits=None),
             )
+        if self.customer_effective_cost_usd is not None:
+            object.__setattr__(self, "customer_effective_cost_usd", _decimal(
+                self.customer_effective_cost_usd, "customer effective cost", max_scale=None,
+                max_precision=50, max_integer_digits=None))
+        ranked_candidates = [item for item in self.candidate_evaluations if item.economic_rank is not None]
+        if any(item.ranking_cost is None for item in ranked_candidates):
+            raise ContractError("Ranked candidate lacks an objective amount")
+        if self.objective is EconomicObjective.CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1:
+            expected_order = sorted(ranked_candidates, key=lambda item: (
+                item.ranking_cost, item.supplier_id, item.route_id, item.route_version))
+            if any(item.customer_price_authority_id is None or item.authorized_member_digest is None
+                   for item in ranked_candidates):
+                raise ContractError("AUTO ranked candidate lacks exact member and CEPC authority")
+        else:
+            expected_order = sorted(ranked_candidates, key=lambda item: (item.ranking_cost, item.route_id))
+            if any(item.customer_price_authority_id is not None or item.customer_cepc_missing
+                   for item in self.candidate_evaluations):
+                raise ContractError("Legacy objective cannot carry CEPC evidence")
+        if [item.economic_rank for item in expected_order] != list(range(1, len(expected_order) + 1)):
+            raise ContractError("Economic ranks are not a deterministic contiguous ordering")
+        actual_order = sorted(ranked_candidates, key=lambda item: item.economic_rank)
+        if any(expected_order[index] is not actual_order[index]
+               for index in range(len(expected_order))):
+            raise ContractError("Economic ranks disagree with the objective ordering")
         if self.selected_route_id is None:
-            if any(value is not None for value in (self.selected_route_version, self.selected_pricing_version_id, self.estimated_cost)):
+            if any(value is not None for value in (self.selected_route_version, self.selected_pricing_version_id,
+                                                    self.estimated_cost, self.customer_effective_cost_usd)):
                 raise ContractError("Unselected decision cannot carry selected-route evidence")
+            if ranked_candidates:
+                raise ContractError("Unselected decision cannot carry ranked eligible candidates")
         else:
             _identifier(self.selected_route_id, "selected route id")
             _identifier(self.selected_pricing_version_id, "selected pricing version id")
@@ -426,17 +522,34 @@ class RouteDecision:
                 or selected[0].economic_rank != 1
                 or selected[0].pricing_version_id != self.selected_pricing_version_id
                 or selected[0].estimated_cost != self.estimated_cost
+                or selected[0].ranking_cost is None
             ):
                 raise ContractError("Selected route must be the first eligible candidate")
+            if self.objective is EconomicObjective.SUPPLIER_ESTIMATED_COST_V1:
+                if selected[0].ranking_cost != selected[0].estimated_cost:
+                    raise ContractError("Legacy ranking must use supplier estimated cost")
+                if any(e.customer_price_authority_id is not None for e in candidates):
+                    raise ContractError("Legacy objective cannot carry CEPC evidence")
+                if any(e.customer_cepc_missing for e in candidates):
+                    raise ContractError("Legacy objective cannot carry CEPC eligibility state")
+                if self.customer_effective_cost_usd is not None:
+                    raise ContractError("Legacy objective cannot carry CEPC")
+            elif (selected[0].customer_price_authority_id is None
+                  or selected[0].ranking_cost is None
+                  or self.customer_effective_cost_usd != selected[0].ranking_cost):
+                raise ContractError("AUTO CEPC selection requires exact price authority")
             tied = [
                 item for item in self.candidate_evaluations
-                if item.eligible and item.estimated_cost == self.estimated_cost
+                if item.eligible and item.ranking_cost == selected[0].ranking_cost
             ]
-            if self.selection_rationale != (
+            expected_rationale = (
                 ReasonCode.LOWEST_EFFECTIVE_COST.value,
-                *((ReasonCode.TIE_BREAK_ROUTE_ID.value,) if len(tied) > 1 else ()),
+                *((ReasonCode.TIE_BREAK_STABLE_ROUTE_IDENTITY.value
+                   if self.objective is EconomicObjective.CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1
+                   else ReasonCode.TIE_BREAK_ROUTE_ID.value,) if len(tied) > 1 else ()),
                 ReasonCode.ELIGIBLE.value,
-            ):
+            )
+            if self.selection_rationale != expected_rationale:
                 raise ContractError("Invalid selected-route rationale")
         if self.selected_route_id is None and self.selection_rationale != (ReasonCode.NO_ELIGIBLE_ROUTE.value,):
             raise ContractError("No-route decision requires fail-closed rationale")
@@ -461,6 +574,21 @@ class RouteDecision:
             "candidate_evaluations": [_evaluation_payload(e) for e in self.candidate_evaluations],
             "selection_rationale": list(self.selection_rationale),
         }
+        if self.objective is EconomicObjective.CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1:
+            if payload["selected"] is not None:
+                selected = next(item for item in self.candidate_evaluations
+                                if item.route_id == self.selected_route_id
+                                and item.route_version == self.selected_route_version)
+                payload["selected"]["customer_effective_cost_usd"] = canonical_decimal(self.customer_effective_cost_usd)
+                payload["selected"]["customer_price_authority_id"] = selected.customer_price_authority_id
+                payload["selected"]["customer_price_authority_version"] = selected.customer_price_authority_version
+                payload["selected"]["customer_price_authority_digest"] = selected.customer_price_authority_digest
+            payload["economic_objective"] = {
+                "objective_id": self.objective.value,
+                "objective_version": 1,
+                "currency": USD,
+                "ranking_tuple": ["customer_effective_cost_usd", "supplier_id", "route_id", "route_version"],
+            }
         # Omit this key for frozen legacy decisions; new task decisions bind
         # their server-owned admission evidence digest into the snapshot.
         if self.admission_evidence_sha256 is not None:
@@ -488,7 +616,7 @@ def _iso(value: datetime) -> str:
 
 
 def _evaluation_payload(value: RouteEvaluation) -> dict:
-    return {
+    payload = {
         "route_id": value.route_id,
         "route_version": value.route_version,
         "pricing_version_id": value.pricing_version_id,
@@ -501,6 +629,25 @@ def _evaluation_payload(value: RouteEvaluation) -> dict:
         "economic_reason_codes": list(value.economic_reason_codes),
         "economic_rank": value.economic_rank,
     }
+    if value.customer_price_authority_id is not None:
+        payload["auto_cepc"] = {
+            "authorized_member_digest": value.authorized_member_digest,
+            "customer_effective_cost_usd": canonical_decimal(value.ranking_cost),
+            "currency": USD,
+            "price_authority_id": value.customer_price_authority_id,
+            "price_authority_version": value.customer_price_authority_version,
+            "price_authority_digest": value.customer_price_authority_digest,
+            "authority_kind": value.customer_authority_kind,
+        }
+    elif value.customer_cepc_reason_code is not None:
+        payload["auto_cepc"] = {"reason_code": value.customer_cepc_reason_code,
+            "authorized_member_digest": value.authorized_member_digest, "currency": USD}
+    elif value.authorized_member_digest is not None:
+        payload["auto_cepc"] = {"status": "NOT_EVALUATED_PRE_CEPC_GATE",
+            "authorized_member_digest": value.authorized_member_digest, "currency": USD}
+    if value.customer_price_authority_id is not None or value.authorized_member_digest is not None:
+        payload["supplier_id"] = value.supplier_id
+    return payload
 
 
 def effective_cost(
@@ -629,6 +776,7 @@ def evaluate_route(
     return RouteEvaluation(
         route_id=route.route_id,
         route_version=route.version,
+        supplier_id=route.supplier_id,
         pricing_version_id=None if pricing is None else pricing.pricing_version_id,
         operational_eligible=operational_eligible,
         economic_eligible=economic_eligible,
@@ -653,6 +801,11 @@ def decide_routes(
     admission_evidence_sha256: bytes | None = None,
     selector_version: str = "economic-cost-v0",
     required_capabilities: Sequence[str] = (),
+    objective: EconomicObjective = EconomicObjective.SUPPLIER_ESTIMATED_COST_V1,
+    cepc_by_route: Mapping[str, tuple[Decimal, str, int, str, str, str]] | None = None,
+    supplier_by_route: Mapping[str, str] | None = None,
+    cepc_reasons_by_route: Mapping[str, str] | None = None,
+    authorized_member_digest_by_route: Mapping[str, str] | None = None,
 ) -> RouteDecision:
     """Evaluate the bounded server-owned candidate set and choose deterministically."""
     if len(routes) > MAX_CANDIDATES:
@@ -661,6 +814,14 @@ def decide_routes(
         if type(value) is not int or not 0 <= value <= MAX_TOKEN_COUNT:
             raise ContractError(f"Invalid {name}")
     _identifier(selector_version, "selector version")
+    if not isinstance(objective, EconomicObjective):
+        raise ContractError("Unknown economic objective")
+    cepc_by_route = cepc_by_route or {}
+    supplier_by_route = supplier_by_route or {}
+    cepc_reasons_by_route = cepc_reasons_by_route or {}
+    authorized_member_digest_by_route = authorized_member_digest_by_route or {}
+    if objective is EconomicObjective.SUPPLIER_ESTIMATED_COST_V1 and cepc_by_route:
+        raise ContractError("Legacy objective cannot accept CEPC inputs")
     if admission_evidence_sha256 is not None and (
         type(admission_evidence_sha256) is not bytes or len(admission_evidence_sha256) != 32
     ):
@@ -671,6 +832,23 @@ def decide_routes(
         raise ContractError("Duplicate route version")
     if len({route.route_id for route in routes}) != len(routes):
         raise ContractError("At most one route version per immutable route ID may be evaluated")
+    routes_by_id = {route.route_id: route for route in routes}
+    if (any(route_id not in routes_by_id for route_id in supplier_by_route)
+            or any(value != routes_by_id[route_id].supplier_id
+                   for route_id, value in supplier_by_route.items())):
+        raise ContractError("Supplier tie-break identity must come from the server route contract")
+    for route_id, value in cepc_by_route.items():
+        if route_id not in routes_by_id or not isinstance(value, tuple) or len(value) != 6:
+            raise ContractError("Invalid or unbounded CEPC candidate binding")
+        amount, authority_id, version, digest, authority_kind, member_digest = value
+        _decimal(amount, "customer effective cost", max_scale=None, max_precision=50, max_integer_digits=None)
+        _identifier(authority_id, "customer price authority id")
+        if (type(version) is not int or version < 1
+                or any(not isinstance(item, str) or len(item) != 64
+                       or any(c not in "0123456789abcdef" for c in item)
+                       for item in (digest, member_digest))
+                or authority_kind not in {"CUSTOMER_PROVIDER_TERMS", "JOUS_CUSTOMER_OFFER"}):
+            raise ContractError("Invalid CEPC authority/member identity")
 
     evaluations = [
         evaluate_route(route, model, decision_time=decision_time, input_token_bound=input_token_bound,
@@ -679,8 +857,50 @@ def decide_routes(
                        pricing=pricing_by_route.get(route.route_id), economic_quantity=economic_quantity)
         for route in routes
     ]
-    eligible = sorted((item for item in evaluations if item.eligible),
-                      key=lambda item: (item.estimated_cost, item.route_id))
+    if objective is EconomicObjective.CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1:
+        enriched = []
+        for item in evaluations:
+            cepc = cepc_by_route.get(item.route_id)
+            if not item.eligible:
+                enriched.append(replace(item, supplier_id=supplier_by_route.get(item.route_id, item.supplier_id),
+                                        authorized_member_digest=authorized_member_digest_by_route.get(item.route_id)))
+            elif cepc is None:
+                reason = cepc_reasons_by_route.get(item.route_id, ReasonCode.CUSTOMER_CEPC_UNAVAILABLE.value)
+                if reason not in {ReasonCode.CUSTOMER_CEPC_UNAVAILABLE.value,
+                                  ReasonCode.CUSTOMER_CEPC_AMBIGUOUS.value,
+                                  ReasonCode.CUSTOMER_CEPC_UNSUPPORTED.value,
+                                  ReasonCode.CUSTOMER_CEPC_INVALID.value}:
+                    reason = ReasonCode.CUSTOMER_CEPC_INVALID.value
+                enriched.append(replace(item, economic_eligible=False, eligible=False,
+                                        economic_reason_codes=(reason,),
+                                        ranking_cost=None,
+                                        customer_cepc_missing=True,
+                                        customer_cepc_reason_code=reason,
+                                        supplier_id=supplier_by_route.get(item.route_id, item.supplier_id),
+                                        authorized_member_digest=authorized_member_digest_by_route.get(item.route_id)))
+            else:
+                amount, authority_id, authority_version, digest, authority_kind, member_digest = cepc
+                if item.pricing_version_id is None or item.estimated_cost is None:
+                    raise ContractError("AUTO CEPC also requires existing supplier pricing evidence")
+                enriched.append(replace(
+                    item, ranking_cost=_decimal(amount, "customer effective cost", max_scale=None,
+                                                max_precision=50, max_integer_digits=None),
+                    customer_price_authority_id=authority_id,
+                    customer_price_authority_version=authority_version,
+                    customer_price_authority_digest=digest,
+                    customer_authority_kind=authority_kind,
+                    authorized_member_digest=member_digest,
+                    supplier_id=supplier_by_route.get(item.route_id, item.supplier_id),
+                ))
+        evaluations = enriched
+    else:
+        evaluations = [replace(item, ranking_cost=item.estimated_cost) for item in evaluations]
+    eligible = sorted(
+        (item for item in evaluations if item.eligible),
+        key=(lambda item: (item.ranking_cost, item.supplier_id, item.route_id, item.route_version))
+        if objective is EconomicObjective.CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1
+        else (lambda item: (item.ranking_cost, item.route_id)),
+    )
     ranked = { (item.route_id, item.route_version): replace(item, economic_rank=index)
                for index, item in enumerate(eligible, start=1) }
     stable_evaluations = tuple(sorted((ranked.get((item.route_id, item.route_version), item) for item in evaluations),
@@ -692,9 +912,11 @@ def decide_routes(
         rationale.append(ReasonCode.NO_ELIGIBLE_ROUTE.value)
     else:
         rationale.append(ReasonCode.LOWEST_EFFECTIVE_COST.value)
-        tied = [item for item in eligible if item.estimated_cost == selected.estimated_cost]
+        tied = [item for item in eligible if item.ranking_cost == selected.ranking_cost]
         if len(tied) > 1:
-            rationale.append(ReasonCode.TIE_BREAK_ROUTE_ID.value)
+            rationale.append(ReasonCode.TIE_BREAK_STABLE_ROUTE_IDENTITY.value
+                             if objective is EconomicObjective.CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1
+                             else ReasonCode.TIE_BREAK_ROUTE_ID.value)
         rationale.append(ReasonCode.ELIGIBLE.value)
     pricing = None if selected is None else pricing_by_route[selected.route_id]
     return RouteDecision(
@@ -713,4 +935,7 @@ def decide_routes(
         candidate_evaluations=stable_evaluations,
         selection_rationale=tuple(rationale),
         admission_evidence_sha256=admission_evidence_sha256,
+        objective=objective,
+        customer_effective_cost_usd=(None if selected is None or objective is EconomicObjective.SUPPLIER_ESTIMATED_COST_V1
+                                     else selected.ranking_cost),
     )

@@ -22,6 +22,9 @@ from jous_api.customer_supply_policy import (
     evaluate_customer_supply,
 )
 from jous_api.route_economics import PricingVersion, RouteVersion
+from jous_api.customer_commercial_price_authority import (
+    CommercialAuthorityKind, CommercialEvidenceType, CustomerCommercialPriceVersion, PriceIdentity,
+)
 from jous_api.server_route_selection import (
     RouteCandidate, RouteSelectionMode, ServerRouteSelector, _route_version,
     decision_insert_values,
@@ -78,7 +81,8 @@ def authorized_universe(candidates):
         binding = SupplyRouteBinding(identity, item.route.route_id, item.route.version)
         policy = CustomerSupplyPolicy(
             "policy-1", 1, "org-1", "project-1", item.capability_id,
-            PolicyStatus.ACTIVE, (item.supply_authority,))
+            PolicyStatus.ACTIVE, (SupplyAuthority.CUSTOMER_AUTHORIZED,
+                                   SupplyAuthority.JOUS_QUALIFIED))
         commercial = CommercialEligibilityEvidence.for_candidate(
             identity, evidence_id=f"commercial-{item.route.route_id}",
             authority_id="commercial-authority", version=1,
@@ -97,7 +101,8 @@ class AutoUnit:
     project = SimpleNamespace(id="project-1")
 
 
-def auto_selector(candidates, universe=None, authority_source=None):
+def auto_selector(candidates, universe=None, authority_source=None, cepc_amounts=None,
+                  missing_price_routes=(), ambiguous_price_routes=()):
     async def candidate_source(unit, logical_model_id, organization_id, at):
         return candidates
 
@@ -105,10 +110,48 @@ def auto_selector(candidates, universe=None, authority_source=None):
                               logical_model_id, at):
         return universe
 
+    async def commercial_price_source(unit, item, member, at):
+        kind = (CommercialAuthorityKind.CUSTOMER_PROVIDER_TERMS
+                if member.supply_authority is SupplyAuthority.CUSTOMER_AUTHORIZED
+                else CommercialAuthorityKind.JOUS_CUSTOMER_OFFER)
+        evidence_type = (CommercialEvidenceType.CUSTOMER_ACCOUNT_TERMS
+                         if kind is CommercialAuthorityKind.CUSTOMER_PROVIDER_TERMS
+                         else CommercialEvidenceType.JOUS_APPROVED_OFFER)
+        pricing = item.pricing
+        version = CustomerCommercialPriceVersion(
+            identity=PriceIdentity(
+                authority_id=f"commercial-{item.route.route_id}", version=1,
+                organization_id=member.organization_id, project_id=member.project_id,
+                logical_model_id=member.logical_model_id,
+                logical_model_version=item.route.logical_model_version,
+                supplier_id=member.supplier_id, route_id=member.route_id,
+                route_version=member.route_version, supply_authority=member.supply_authority.value,
+                authority_kind=kind),
+            service_tier=item.route.service_tier,
+            billing_basis="token_linear_customer_price_v1", currency="USD",
+            input_rate_per_million=(Decimal(cepc_amounts[item.route.route_id]) * Decimal(100000)
+                                    if cepc_amounts and item.route.route_id in cepc_amounts
+                                    else pricing.input_price_per_1m),
+            cached_input_rate_per_million=None,
+            output_rate_per_million=pricing.output_price_per_1m,
+            request_fee_usd=None, request_fee_applicable=False, fee_basis_verified=True,
+            source_id=f"source-{item.route.route_id}", source_version="v1",
+            evidence_reference=f"evidence-{item.route.route_id}", evidence_digest="0"*64,
+            evidence_type=evidence_type, approved=True, approved_by="server-review",
+            approved_at=NOW-timedelta(days=2), effective_from=NOW-timedelta(days=1),
+            created_at=NOW-timedelta(days=1), valid_until=NOW+timedelta(days=1))
+        if item.route.route_id in missing_price_routes:
+            return (), ()
+        if item.route.route_id in ambiguous_price_routes:
+            return (version, replace(version, identity=replace(
+                version.identity, authority_id=f"other-{item.route.route_id}"), authority_digest=None)), ()
+        return (version,), ()
+
     return ServerRouteSelector(
         candidate_source, mode=RouteSelectionMode.AUTO,
         authorized_universe_source=universe_source if universe is not None else None,
         supply_authority_source=authority_source,
+        commercial_price_source=commercial_price_source,
     )
 
 
@@ -250,6 +293,89 @@ class ServerRouteSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([route.route_id for route in ranking.call_args.args[1]],
                          ["route-authorized"])
         self.assertEqual(result.decision.selected_route_id, "route-authorized")
+
+    async def test_auto_ranks_only_cepc_while_persisting_distinct_supplier_estimate(self):
+        direct = candidate("route-direct", cost="0.001",
+                           supply_authority=SupplyAuthority.CUSTOMER_AUTHORIZED)
+        jous = candidate("route-jous", cost="0.9", supply_authority=SupplyAuthority.JOUS_QUALIFIED)
+        universe, source = authorized_universe((direct, jous))
+        selector = auto_selector((direct, jous), universe, source,
+                                 cepc_amounts={"route-direct": "0.012", "route-jous": "0.010"})
+        result = await self._auto_select((direct, jous), selector=selector)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.decision.selected_route_id, "route-jous")
+        self.assertEqual(result.decision.objective.value,
+                         "CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1")
+        self.assertEqual(result.decision.customer_effective_cost_usd, Decimal("0.010"))
+        self.assertNotEqual(result.decision.estimated_cost, result.decision.customer_effective_cost_usd)
+        evals = {item.route_id: item for item in result.decision.candidate_evaluations}
+        self.assertEqual(evals["route-direct"].ranking_cost, Decimal("0.012"))
+        self.assertEqual(evals["route-jous"].ranking_cost, Decimal("0.010"))
+        task = SimpleNamespace(id="task", organization_id="org-1", project_id="project-1",
+            actor_user_id="actor", dispatch_claim_id="claim", request_parameters={"selection_mode": "AUTO"})
+        values = decision_insert_values(task, result)
+        self.assertEqual(values["estimated_cost_usd"], result.candidate.pricing and result.decision.estimated_cost)
+        self.assertEqual(values["customer_effective_cost_usd"], Decimal("0.010"))
+        self.assertEqual(values["customer_price_authority_id"], "commercial-route-jous")
+        self.assertEqual(values["customer_price_authority_version"], 1)
+        self.assertEqual(values["customer_price_authority_digest"],
+                         bytes.fromhex(result.cepc_candidate.price_authority.authority_digest))
+        self.assertEqual(values["pricing_version_id"], "price-route-jous")
+        import json
+        snapshot = json.loads(values["decision_snapshot"])
+        self.assertEqual(snapshot["economic_objective"]["objective_id"],
+                         "CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1")
+        self.assertEqual(snapshot["selected"]["customer_effective_cost_usd"], "0.01")
+
+    async def test_auto_missing_cepc_excludes_only_that_economic_candidate(self):
+        missing = candidate("route-no-offer", cost="0.00001")
+        priced = candidate("route-priced", cost="2")
+        universe, source = authorized_universe((missing, priced))
+        selector = auto_selector((missing, priced), universe, source,
+                                 missing_price_routes={"route-no-offer"})
+        result = await self._auto_select((missing, priced), selector=selector)
+        self.assertEqual(result.decision.selected_route_id, "route-priced")
+        evaluations = {item.route_id: item for item in result.decision.candidate_evaluations}
+        self.assertTrue(evaluations["route-no-offer"].operational_eligible)
+        self.assertFalse(evaluations["route-no-offer"].eligible)
+        self.assertIn("CUSTOMER_CEPC_UNAVAILABLE", evaluations["route-no-offer"].economic_reason_codes)
+        import json
+        snapshot = json.loads(result.decision.canonical_json())
+        self.assertEqual(snapshot["candidate_evaluations"][0]["auto_cepc"]["reason_code"],
+                         "CUSTOMER_CEPC_UNAVAILABLE")
+        only_missing_universe, only_missing_source = authorized_universe((missing,))
+        only_missing_selector = auto_selector((missing,), only_missing_universe,
+            only_missing_source, missing_price_routes={"route-no-offer"})
+        self.assertIsNone(await self._auto_select((missing,), selector=only_missing_selector))
+
+    async def test_auto_equal_scope_cepc_ambiguity_fails_closed_without_reranking(self):
+        item = candidate("route-ambiguous")
+        universe, source = authorized_universe((item,))
+        selector = auto_selector((item,), universe, source,
+                                 ambiguous_price_routes={"route-ambiguous"})
+        self.assertIsNone(await self._auto_select((item,), selector=selector))
+
+    async def test_auto_equal_cepc_uses_supplier_route_identity_not_supply_class(self):
+        first = candidate("z-route", supplier_id="alpha_supplier",
+                          supply_authority=SupplyAuthority.CUSTOMER_AUTHORIZED)
+        second = candidate("a-route", supplier_id="zeta_supplier",
+                           supply_authority=SupplyAuthority.JOUS_QUALIFIED)
+        universe, source = authorized_universe((first, second))
+        selector = auto_selector((second, first), universe, source,
+                                 cepc_amounts={"z-route": "0.01", "a-route": "0.01"})
+        result = await self._auto_select((second, first), selector=selector)
+        self.assertEqual(result.decision.selected_route_id, "z-route")
+        self.assertIn("TIE_BREAK_STABLE_ROUTE_IDENTITY", result.decision.selection_rationale)
+
+    async def test_auto_64_candidate_persisted_snapshot_stays_within_bound(self):
+        candidates = tuple(candidate(f"route-{index:02d}", cost="1") for index in range(64))
+        universe, source = authorized_universe(candidates)
+        selector = auto_selector(candidates, universe, source)
+        result = await self._auto_select(candidates, selector=selector)
+        task = SimpleNamespace(id="task", organization_id="org-1", project_id="project-1",
+            actor_user_id="actor", dispatch_claim_id="claim", request_parameters={"selection_mode": "AUTO"})
+        values = decision_insert_values(task, result)
+        self.assertLessEqual(len(values["decision_snapshot"].encode("utf-8")), 65_536)
 
     async def test_auto_selection_retains_exact_member_universe_and_persisted_envelope(self):
         import json

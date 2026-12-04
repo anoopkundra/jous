@@ -177,13 +177,97 @@ class SQLUnit:
            pricing_version_id,selected_route_id,selected_route_version,service_tier,currency,
            billing_basis,input_token_bound,output_allowance,estimated_cost_usd,
            decision_snapshot,snapshot_sha256,funding_authority_id,
-           funding_authority_version,funding_authority_digest)
+           funding_authority_version,funding_authority_digest,
+           customer_price_authority_id,customer_price_authority_version,
+           customer_price_authority_digest,customer_effective_cost_usd)
           VALUES (:task_id,:organization_id,:project_id,:actor_user_id,:dispatch_claim_id,
            :decision_version,:selector_version,:logical_model_id,:logical_model_version,:decided_at,
            :pricing_version_id,:selected_route_id,:selected_route_version,:service_tier,:currency,
            :billing_basis,:input_token_bound,:output_allowance,:estimated_cost_usd,
            :decision_snapshot,:snapshot_sha256,:funding_authority_id,
-           :funding_authority_version,:funding_authority_digest)"""), values)
+           :funding_authority_version,:funding_authority_digest,
+           :customer_price_authority_id,:customer_price_authority_version,
+           :customer_price_authority_digest,:customer_effective_cost_usd)"""), values)
+
+    async def customer_commercial_price_inputs(
+        self, organization_id, project_id, logical_model_id, logical_model_version,
+        supplier_id, route_id, route_version, at,
+    ):
+        """Read only server-approved commercial schedules/events for one exact candidate."""
+        from .customer_commercial_price_authority import (
+            CommercialAuthorityKind, CommercialEvidenceType, CustomerCommercialPriceVersion,
+            PriceAuthorityEvent, PriceEventKind, PriceIdentity,
+        )
+        prices = (await self.session.execute(text("""SELECT
+            authority_id,authority_version,authority_digest,organization_id,project_id,
+            logical_model_id,logical_model_version,supplier_id,route_id,route_version,
+            supply_authority,authority_kind,service_tier,billing_basis,currency,
+            input_rate_per_million,cached_input_rate_per_million,output_rate_per_million,
+            request_fee_applicable,customer_request_fee_usd,fee_basis_verified,
+            source_id,source_version,evidence_type,evidence_reference,evidence_digest,
+            approval_status,approved_by,approved_at,effective_from,valid_until,created_at
+          FROM public.customer_commercial_price_versions
+          WHERE organization_id=:organization_id AND (project_id IS NULL OR project_id=:project_id)
+            AND logical_model_id=:logical_model_id AND logical_model_version=:logical_model_version
+            AND supplier_id=:supplier_id AND route_id=:route_id AND route_version=:route_version
+          ORDER BY project_id NULLS FIRST,effective_from,authority_id,authority_version"""), {
+              "organization_id": organization_id, "project_id": project_id,
+              "logical_model_id": logical_model_id, "logical_model_version": logical_model_version,
+              "supplier_id": supplier_id, "route_id": route_id, "route_version": route_version,
+          })).mappings().all()
+        if not prices:
+            return (), ()
+        def hexdigest(value):
+            return bytes(value).hex()
+        versions = tuple(CustomerCommercialPriceVersion(
+            identity=PriceIdentity(
+                authority_id=str(row["authority_id"]), version=row["authority_version"],
+                organization_id=str(row["organization_id"]),
+                project_id=None if row["project_id"] is None else str(row["project_id"]),
+                logical_model_id=row["logical_model_id"], logical_model_version=row["logical_model_version"],
+                supplier_id=row["supplier_id"], route_id=row["route_id"], route_version=row["route_version"],
+                supply_authority=row["supply_authority"],
+                authority_kind=CommercialAuthorityKind(row["authority_kind"])),
+            service_tier=row["service_tier"], billing_basis=row["billing_basis"], currency=row["currency"],
+            input_rate_per_million=row["input_rate_per_million"],
+            cached_input_rate_per_million=row["cached_input_rate_per_million"],
+            output_rate_per_million=row["output_rate_per_million"],
+            request_fee_usd=row["customer_request_fee_usd"],
+            request_fee_applicable=row["request_fee_applicable"], fee_basis_verified=row["fee_basis_verified"],
+            source_id=row["source_id"], source_version=row["source_version"],
+            evidence_reference=row["evidence_reference"], evidence_digest=hexdigest(row["evidence_digest"]),
+            evidence_type=CommercialEvidenceType(row["evidence_type"]),
+            approved=row["approval_status"] == "APPROVED", approved_by=row["approved_by"],
+            approved_at=row["approved_at"], effective_from=row["effective_from"],
+            valid_until=row["valid_until"], created_at=row["created_at"],
+            authority_digest=hexdigest(row["authority_digest"]),
+        ) for row in prices)
+        events_rows = (await self.session.execute(text("""SELECT
+            e.event_id,e.authority_id,e.authority_version,e.authority_digest,e.event_kind,e.occurred_at,
+            e.replacement_authority_id,e.replacement_authority_version,e.replacement_authority_digest,
+            e.effective_boundary,e.dispatch_honor_until,e.evidence_reference,e.evidence_digest
+          FROM public.customer_commercial_price_events e
+          JOIN public.customer_commercial_price_versions v
+            ON v.authority_id=e.authority_id AND v.authority_version=e.authority_version
+          WHERE v.organization_id=:organization_id AND v.logical_model_id=:logical_model_id
+            AND v.logical_model_version=:logical_model_version AND v.supplier_id=:supplier_id
+            AND v.route_id=:route_id AND v.route_version=:route_version
+            AND (v.project_id IS NULL OR v.project_id=:project_id)"""), {
+              "organization_id": organization_id, "logical_model_id": logical_model_id,
+              "logical_model_version": logical_model_version, "supplier_id": supplier_id,
+              "route_id": route_id, "route_version": route_version, "project_id": project_id,
+          })).mappings().all()
+        events = tuple(PriceAuthorityEvent(
+            event_id=str(row["event_id"]), kind=PriceEventKind(row["event_kind"]),
+            authority_id=str(row["authority_id"]), authority_version=row["authority_version"],
+            authority_digest=hexdigest(row["authority_digest"]), occurred_at=row["occurred_at"],
+            evidence_reference=row["evidence_reference"], evidence_digest=hexdigest(row["evidence_digest"]),
+            replacement_id=None if row["replacement_authority_id"] is None else str(row["replacement_authority_id"]),
+            replacement_version=row["replacement_authority_version"],
+            replacement_digest=None if row["replacement_authority_digest"] is None else hexdigest(row["replacement_authority_digest"]),
+            effective_boundary=row["effective_boundary"], dispatch_honor_until=row["dispatch_honor_until"],
+        ) for row in events_rows)
+        return versions, events
 
     async def dispatch_context(self, task):
         """Read the exact persisted decision and bound non-secret authority in the auth transaction."""

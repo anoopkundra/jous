@@ -6,6 +6,7 @@ import unittest
 
 from jous_api.route_economics import (
     ContractError,
+    EconomicObjective,
     LogicalModelVersion,
     PricingVersion,
     ReasonCode,
@@ -338,6 +339,41 @@ class DecisionTests(unittest.TestCase):
         routes = [route(f"route-{index:02d}") for index in range(65)]
         with self.assertRaises(ContractError):
             self.decide((routes, {}))
+
+    def test_auto_cepc_objective_is_explicit_and_keeps_supplier_estimate_separate(self):
+        routes = [route("supplier-cheap"), route("customer-cheap")]
+        prices = {item.route_id: pricing(item.route_id, input_price="1" if item.route_id == "supplier-cheap" else "9")
+                  for item in routes}
+        cepc = {
+            "supplier-cheap": (Decimal("0.012"), "authority-a", 1, "a"*64,
+                               "CUSTOMER_PROVIDER_TERMS", "b"*64),
+            "customer-cheap": (Decimal("0.010"), "authority-b", 1, "c"*64,
+                               "JOUS_CUSTOMER_OFFER", "d"*64),
+        }
+        decision = decide_routes(
+            model(), routes, prices, decision_time=NOW, input_token_bound=100,
+            output_allowance=20,
+            objective=EconomicObjective.CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1,
+            cepc_by_route=cepc,
+            supplier_by_route={item.route_id: item.supplier_id for item in routes})
+        self.assertEqual(decision.selected_route_id, "customer-cheap")
+        self.assertEqual(decision.customer_effective_cost_usd, Decimal("0.010"))
+        self.assertNotEqual(decision.estimated_cost, decision.customer_effective_cost_usd)
+        self.assertIn('"objective_id":"CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1"', decision.canonical_json())
+
+    def test_64_candidate_cepc_snapshot_stays_within_existing_limit(self):
+        routes = [route(f"route-{index:02d}") for index in range(64)]
+        prices = {item.route_id: pricing(item.route_id) for item in routes}
+        cepc = {item.route_id: (Decimal("0.001"), f"authority-{index}", 1,
+                                f"{index + 1:064x}", "JOUS_CUSTOMER_OFFER", f"{index + 100:064x}")
+                for index, item in enumerate(routes)}
+        decision = decide_routes(
+            model(), routes, prices, decision_time=NOW, input_token_bound=100,
+            output_allowance=20,
+            objective=EconomicObjective.CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1,
+            cepc_by_route=cepc,
+            supplier_by_route={item.route_id: item.supplier_id for item in routes})
+        self.assertLessEqual(len(decision.canonical_json().encode("utf-8")), 65_536)
 
 
 class HistoricalQwenEvidenceTests(unittest.TestCase):

@@ -15,6 +15,7 @@ from jous_supply.registry import (HF_ROUTE, OPENAI_CUSTOMER_DIRECT_ROUTE,
                                   admission_compatibility_id)
 
 from .route_economics import (
+    EconomicObjective,
     LogicalModelVersion,
     PricingVersion,
     RouteDecision,
@@ -33,6 +34,10 @@ from .authorized_supply_universe import (
     SupplyUniverseError,
 )
 from .customer_supply_policy import SupplyAuthority
+from .customer_commercial_price_authority import (
+    AuthorizedCEPCCandidate,
+    select_price_version,
+)
 
 
 class RouteSelectionMode(StrEnum):
@@ -62,6 +67,7 @@ class RouteSelection:
     mode: RouteSelectionMode = RouteSelectionMode.NON_AUTO
     authorized_universe_sha256: str | None = None
     authorized_member: AuthorizedSupplyMember | None = None
+    cepc_candidate: AuthorizedCEPCCandidate | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, RouteSelectionMode):
@@ -70,7 +76,13 @@ class RouteSelection:
             if (not isinstance(self.authorized_member, AuthorizedSupplyMember)
                     or not isinstance(self.authorized_universe_sha256, str)):
                 raise ValueError("AUTO selection requires its exact authorized member")
-        elif self.authorized_member is not None or self.authorized_universe_sha256 is not None:
+            if (self.decision.objective is not EconomicObjective.CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1
+                    or not isinstance(self.cepc_candidate, AuthorizedCEPCCandidate)
+                    or self.cepc_candidate.authorized_member != self.authorized_member
+                    or self.cepc_candidate.route_candidate is not self.candidate):
+                raise ValueError("AUTO selection requires the exact CEPC-resolved member")
+        elif (self.authorized_member is not None or self.authorized_universe_sha256 is not None
+              or self.cepc_candidate is not None):
             raise ValueError("NON_AUTO selection cannot carry AUTO authority")
 
 
@@ -206,13 +218,15 @@ class ServerRouteSelector:
 
     def __init__(self, candidate_source=None, *, mode: RouteSelectionMode = RouteSelectionMode.NON_AUTO,
                  authorized_universe_source=None,
-                 supply_authority_source: SupplyAuthoritySource | None = None):
+                 supply_authority_source: SupplyAuthoritySource | None = None,
+                 commercial_price_source=None):
         if not isinstance(mode, RouteSelectionMode):
             raise ValueError("Route selection mode must be server-configured")
         self._candidate_source = candidate_source or self._database_candidates
         self._mode = mode
         self._authorized_universe_source = authorized_universe_source
         self._supply_authority_source = supply_authority_source
+        self._commercial_price_source = commercial_price_source or self._database_commercial_prices
 
     @property
     def mode(self) -> RouteSelectionMode:
@@ -283,6 +297,26 @@ class ServerRouteSelector:
             capability_id=_single_route_capability(route),
         ),)
 
+    async def _database_commercial_prices(self, unit, candidate, member, at):
+        source = getattr(unit, "customer_commercial_price_inputs", None)
+        if source is None:
+            return (), ()
+        return await _maybe_await(source(
+            member.organization_id, member.project_id, member.logical_model_id,
+            candidate.route.logical_model_version, member.supplier_id,
+            member.route_id, member.route_version, at))
+
+    @staticmethod
+    def _cepc_reason(error: Exception) -> str:
+        message = str(error).lower()
+        if "ambiguous" in message:
+            return "CUSTOMER_CEPC_AMBIGUOUS"
+        if "unsupported" in message or "currency" in message or "billing" in message:
+            return "CUSTOMER_CEPC_UNSUPPORTED"
+        if "no current" in message or "not found" in message:
+            return "CUSTOMER_CEPC_UNAVAILABLE"
+        return "CUSTOMER_CEPC_INVALID"
+
     async def select(
         self,
         unit,
@@ -326,6 +360,10 @@ class ServerRouteSelector:
         )
         ranking_candidates = candidates
         authorized_matches: tuple[tuple[RouteCandidate, AuthorizedSupplyMember], ...] = ()
+        cepc_candidates: dict[str, AuthorizedCEPCCandidate] = {}
+        cepc_inputs: dict[str, tuple] = {}
+        cepc_reasons: dict[str, str] = {}
+        member_digests: dict[str, str] = {}
         if self._mode is RouteSelectionMode.AUTO:
             try:
                 authorized_matches = _authorized_candidates(
@@ -340,11 +378,12 @@ class ServerRouteSelector:
                 return None
             if not ranking_candidates:
                 return None
+            member_by_candidate = {id(candidate): member for candidate, member in authorized_matches}
             # AUTO admits only operational survivors to the economic ranking
             # seam. evaluate_route is the existing pure gate; route_economics
             # itself remains unchanged and performs the final deterministic rank.
             try:
-                ranking_candidates = tuple(
+                technical_candidates = tuple(
                     candidate for candidate in ranking_candidates
                     if evaluate_route(
                         candidate.route, model, decision_time=decision_time,
@@ -357,8 +396,47 @@ class ServerRouteSelector:
                 )
             except Exception:
                 return None
-            if not ranking_candidates:
+            if not technical_candidates:
                 return None
+            # Supplier/reference pricing remains a required existing route
+            # prerequisite, but its amount is never passed as AUTO's rank.
+            for candidate in ranking_candidates:
+                member = member_by_candidate[id(candidate)]
+                member_digests[candidate.route.route_id] = member.binding_sha256
+            for candidate in technical_candidates:
+                member = member_by_candidate[id(candidate)]
+                try:
+                    evaluation = evaluate_route(
+                        candidate.route, model, decision_time=decision_time,
+                        input_token_bound=input_token_bound, output_allowance=output_allowance,
+                        context_admission=context_admission, economic_quantity=economic_quantity,
+                        pricing=candidate.pricing)
+                    if not evaluation.eligible or evaluation.estimated_cost is None or candidate.pricing is None:
+                        continue
+                    versions, events = await _maybe_await(self._commercial_price_source(
+                        unit, candidate, member, decision_time))
+                    authority = select_price_version(
+                        versions, organization_id=member.organization_id, project_id=member.project_id,
+                        logical_model_id=member.logical_model_id,
+                        logical_model_version=candidate.route.logical_model_version,
+                        supplier_id=member.supplier_id, route_id=member.route_id,
+                        route_version=member.route_version,
+                        supply_authority=member.supply_authority.value,
+                        service_tier=candidate.route.service_tier, at=decision_time, events=events)
+                    amount = authority.cepc(input_token_bound, output_allowance)
+                    cepc_candidate = AuthorizedCEPCCandidate(
+                        member, candidate, candidate.pricing.pricing_version_id,
+                        evaluation.estimated_cost, authority, amount)
+                    cepc_candidates[candidate.route.route_id] = cepc_candidate
+                    cepc_inputs[candidate.route.route_id] = (
+                        amount, authority.identity.authority_id, authority.identity.version,
+                        authority.authority_digest, authority.identity.authority_kind.value,
+                        member.binding_sha256)
+                except Exception as exc:
+                    cepc_reasons[candidate.route.route_id] = self._cepc_reason(exc)
+        objective = (EconomicObjective.CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1
+                     if self._mode is RouteSelectionMode.AUTO
+                     else EconomicObjective.SUPPLIER_ESTIMATED_COST_V1)
         decision = decide_routes(
             model,
             [candidate.route for candidate in ranking_candidates],
@@ -370,6 +448,12 @@ class ServerRouteSelector:
             context_admission=context_admission,
             economic_quantity=economic_quantity,
             admission_evidence_sha256=admission_evidence_sha256,
+            objective=objective,
+            cepc_by_route=cepc_inputs if self._mode is RouteSelectionMode.AUTO else None,
+            cepc_reasons_by_route=cepc_reasons if self._mode is RouteSelectionMode.AUTO else None,
+            authorized_member_digest_by_route=member_digests if self._mode is RouteSelectionMode.AUTO else None,
+            supplier_by_route={candidate.route.route_id: candidate.route.supplier_id
+                               for candidate in ranking_candidates},
         )
         if decision.selected_route_id is None:
             return None
@@ -390,16 +474,21 @@ class ServerRouteSelector:
                     "transmission_authorization_id", "transmission_authorization_version")):
                 return None
         selected_member = None
+        selected_cepc_candidate = None
         if self._mode is RouteSelectionMode.AUTO:
             selected_members = [member for candidate, member in authorized_matches
                                 if candidate is selected]
             if len(selected_members) != 1 or universe is None:
                 return None
             selected_member = selected_members[0]
+            selected_cepc_candidate = cepc_candidates.get(selected.route.route_id)
+            if selected_cepc_candidate is None:
+                return None
         return RouteSelection(
             selected, decision, self._mode,
             None if universe is None else universe.binding_sha256,
             selected_member,
+            selected_cepc_candidate,
         )
 
 
@@ -421,6 +510,14 @@ def decision_insert_values(task: Any, selection: RouteSelection) -> dict[str, An
     if task_admission_digest != decision_admission_digest:
         raise ValueError("Route decision admission evidence mismatch")
     snapshot, digest = decision.snapshot_evidence()
+    cepc_candidate = selection.cepc_candidate
+    if selection.mode is RouteSelectionMode.AUTO:
+        if (decision.objective is not EconomicObjective.CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1
+                or cepc_candidate is None
+                or cepc_candidate.route_candidate is not candidate
+                or cepc_candidate.authorized_member != selection.authorized_member
+                or decision.customer_effective_cost_usd != cepc_candidate.customer_effective_cost_usd):
+            raise ValueError("AUTO CEPC decision evidence does not match selected exact candidate")
     if selection.mode is RouteSelectionMode.AUTO:
         from .auto_dispatch_continuity import build_auto_envelope, canonical_snapshot_with_auto
         params = task_parameters if isinstance(task_parameters, dict) else {}
@@ -468,4 +565,12 @@ def decision_insert_values(task: Any, selection: RouteSelection) -> dict[str, An
         "funding_authority_id": funding["funding_authority_id"],
         "funding_authority_version": funding["authority_version"],
         "funding_authority_digest": bytes(funding["authority_digest"]),
+        "customer_price_authority_id": (None if cepc_candidate is None else
+                                        cepc_candidate.price_authority.identity.authority_id),
+        "customer_price_authority_version": (None if cepc_candidate is None else
+                                             cepc_candidate.price_authority.identity.version),
+        "customer_price_authority_digest": (None if cepc_candidate is None else
+                                             bytes.fromhex(cepc_candidate.price_authority.authority_digest)),
+        "customer_effective_cost_usd": (None if cepc_candidate is None else
+                                        cepc_candidate.customer_effective_cost_usd),
     }
