@@ -264,7 +264,7 @@ class ExactDispatchPriceValidationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_migration_encodes_distinct_cepc_binding_and_no_runtime_writes(self):
         migration = (Path(__file__).resolve().parents[1] / "services/api/migrations/versions/0018_customer_commercial_price_authority.py").read_text()
-        self.assertIn('revision = "0018_customer_commercial_price_authority"', migration)
+        self.assertIn('revision = "0018_customer_price_authority"', migration)
         self.assertIn('down_revision = "0017_processor_cached_input_acl"', migration)
         for sql in ("ENABLE ROW LEVEL SECURITY", "FORCE ROW LEVEL SECURITY", "REVOKE ALL ON TABLE",
                     "GRANT SELECT (", "GRANT INSERT (customer_price_authority_id", "ck_route_decisions_customer_price_binding"):

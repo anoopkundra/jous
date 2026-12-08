@@ -21,7 +21,7 @@ class ReconciliationEvidenceSchemaTests(unittest.TestCase):
 
     def test_migration_is_linear_successor_of_v1_4c(self):
         scripts = ScriptDirectory.from_config(Config(str(INI)))
-        self.assertEqual(scripts.get_heads(), ["0017_processor_cached_input_acl"])
+        self.assertEqual(scripts.get_heads(), ["0018_customer_price_authority"])
         self.assertEqual((self.migration.revision, self.migration.down_revision),
                          ("0010_reconciliation_evidence", "0009_economic_ledger_core"))
         self.assertEqual(len(scripts.get_revisions("heads")), 1)

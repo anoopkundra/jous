@@ -1,7 +1,7 @@
 """Add immutable customer commercial price authority and CEPC bindings."""
 from alembic import op
 
-revision = "0018_customer_commercial_price_authority"
+revision = "0018_customer_price_authority"
 down_revision = "0017_processor_cached_input_acl"
 branch_labels = None
 depends_on = None

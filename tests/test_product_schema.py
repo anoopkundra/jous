@@ -17,7 +17,8 @@ class ProductSchemaTests(unittest.TestCase):
         self.assertEqual(set(Base.metadata.tables),{'public.'+n for n in
             ('users','organizations','organization_memberships','projects','tasks','executions','usage_events',
              'supplier_funding_authorities','economic_receipts','ledger_accounts','ledger_transactions','ledger_entries',
-             'provider_connections','provider_connection_events','provider_data_transmission_authorizations')})
+             'provider_connections','provider_connection_events','provider_data_transmission_authorizations',
+             'customer_commercial_price_versions','customer_commercial_price_events')})
         self.assertEqual(tuple(tasks.columns.keys()),TASK_COLUMNS)
         self.assertEqual(tuple(executions.columns.keys()),EXECUTION_COLUMNS)
         transmission = ProviderDataTransmissionAuthorization.__table__
@@ -84,9 +85,10 @@ class ProductSchemaTests(unittest.TestCase):
         self.assertEqual(set(executions.indexes),set())
     def test_exact_linear_migration_chain(self):
         scripts=ScriptDirectory.from_config(Config(str(INI)))
-        self.assertEqual(scripts.get_heads(),['0017_processor_cached_input_acl'])
+        self.assertEqual(scripts.get_heads(),['0018_customer_price_authority'])
         revisions=list(scripts.walk_revisions())
         self.assertEqual([(r.revision,r.down_revision) for r in revisions],[
+            ('0018_customer_price_authority','0017_processor_cached_input_acl'),
             ('0017_processor_cached_input_acl','0016_customer_direct_pricing'),
             ('0016_customer_direct_pricing','0015_openai_data_transmission'),
             ('0015_openai_data_transmission','0014_openai_input_count'),
