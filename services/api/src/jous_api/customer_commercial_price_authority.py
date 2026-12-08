@@ -412,3 +412,138 @@ def validate_price_for_dispatch(version: CustomerCommercialPriceVersion, *, at: 
                 raise PriceAuthorityError("selected price is outside its dispatch honoring interval")
             if version.valid_until is not None and event.dispatch_honor_until > version.valid_until:
                 raise PriceAuthorityError("dispatch honor deadline exceeds original validity")
+
+
+@dataclass(frozen=True)
+class ValidatedCommercialPriceEvidence:
+    """Exact immutable customer-price evidence validated for one dispatch."""
+
+    authority_id: str
+    authority_version: int
+    authority_digest: str
+    authority_kind: str
+    customer_effective_cost_usd: Decimal
+    organization_id: str
+    project_id: str | None
+    dispatch_project_id: str
+    logical_model_id: str
+    logical_model_version: int
+    supplier_id: str
+    route_id: str
+    route_version: int
+    supply_authority: str
+    service_tier: str
+    selected_at: datetime
+    validated_at: datetime
+
+
+async def validate_exact_price_authority_for_dispatch(
+    source: Any, *, authority_id: str, authority_version: int, authority_digest: str,
+    customer_effective_cost_usd: Decimal | str, organization_id: str, project_id: str,
+    logical_model_id: str, logical_model_version: int, supplier_id: str, route_id: str,
+    route_version: int, supply_authority: str, service_tier: str,
+    input_token_bound: int, output_allowance: int, selected_at: datetime,
+    at: datetime,
+) -> ValidatedCommercialPriceEvidence:
+    """Load and validate one exact persisted price authority; never select a price.
+
+    ``source`` is the trusted server-owned dispatch unit. It must expose a
+    bounded exact-identity read and cannot be supplied by the task/request.
+    """
+    try:
+        loader = getattr(source, "customer_commercial_price_dispatch_inputs", None)
+        if not callable(loader):
+            raise PriceAuthorityError("trusted dispatch price source is unavailable")
+        versions, events = await loader(authority_id, authority_version, organization_id)
+        versions, events = tuple(versions), tuple(events)
+        if not isinstance(authority_id, str) or not authority_id or type(authority_version) is not int:
+            raise PriceAuthorityError("persisted price authority identity is malformed")
+        if len(authority_digest) != 64 or any(c not in "0123456789abcdef" for c in authority_digest):
+            raise PriceAuthorityError("persisted price authority digest is malformed")
+        exact = [v for v in versions if (v.identity.authority_id, v.identity.version,
+                                         v.authority_digest) ==
+                 (authority_id, authority_version, authority_digest)]
+        if len(exact) != 1:
+            raise PriceAuthorityError("exact commercial price authority is missing or ambiguous")
+        version = exact[0]
+        identity = version.identity
+        if (identity.authority_id, identity.version, version.authority_digest,
+            identity.organization_id, identity.logical_model_id,
+            identity.logical_model_version, identity.supplier_id, identity.route_id,
+            identity.route_version, identity.supply_authority, version.service_tier) != (
+            authority_id, authority_version, authority_digest, organization_id,
+            logical_model_id, logical_model_version, supplier_id, route_id, route_version,
+            supply_authority, service_tier):
+            raise PriceAuthorityError("commercial price authority does not match dispatch identity")
+        if identity.project_id not in (None, project_id):
+            raise PriceAuthorityError("commercial price authority project scope does not match dispatch")
+        validate_price_for_dispatch(version, at=at, events=events, selected_at=selected_at,
+                                    versions=versions)
+        expected_amount = _decision_money(customer_effective_cost_usd,
+                                           "persisted customer effective cost")
+        derived_amount = version.cepc(input_token_bound, output_allowance)
+        if derived_amount != expected_amount:
+            raise PriceAuthorityError("persisted customer effective cost does not match exact authority")
+        return ValidatedCommercialPriceEvidence(
+            authority_id=authority_id, authority_version=authority_version,
+            authority_digest=authority_digest, authority_kind=identity.authority_kind.value,
+            customer_effective_cost_usd=derived_amount,
+            organization_id=organization_id, project_id=identity.project_id,
+            dispatch_project_id=project_id,
+            logical_model_id=logical_model_id, logical_model_version=logical_model_version,
+            supplier_id=supplier_id, route_id=route_id, route_version=route_version,
+            supply_authority=supply_authority, service_tier=service_tier,
+            selected_at=_utc(selected_at), validated_at=_utc(at),
+        )
+    except PriceAuthorityError:
+        raise
+    except Exception:
+        # Source, parsing, or lifecycle failures all deny dispatch without
+        # leaking provider/database details into the public error surface.
+        raise PriceAuthorityError("commercial price authority validation failed") from None
+
+
+def assert_validated_price_identity(
+    evidence: ValidatedCommercialPriceEvidence, *, member: Any, task: Any,
+    decision: Any, route: Any,
+) -> None:
+    """Final local-only check; never reads the authority source or reruns currentness."""
+    from decimal import Decimal
+    identity = evidence
+    member_authority = getattr(getattr(member, "supply_authority", None), "value", None)
+    persisted_digest = decision.get("customer_price_authority_digest")
+    if isinstance(persisted_digest, (bytes, bytearray, memoryview)):
+        persisted_digest = bytes(persisted_digest).hex()
+    amount = decision.get("customer_effective_cost_usd")
+    try:
+        amount = amount if isinstance(amount, Decimal) else Decimal(str(amount))
+    except (InvalidOperation, TypeError, ValueError):
+        raise PriceAuthorityError("persisted CEPC binding changed after validation") from None
+    if (identity.organization_id, identity.dispatch_project_id, identity.logical_model_id,
+        identity.supplier_id, identity.route_id, identity.route_version,
+        identity.supply_authority) != (
+        str(task.organization_id), str(task.project_id), task.logical_model_id,
+        getattr(member, "supplier_id", None), getattr(member, "route_id", None),
+        getattr(member, "route_version", None), member_authority):
+        raise PriceAuthorityError("validated commercial price no longer matches AUTO member")
+    if identity.project_id not in (None, str(task.project_id)):
+        raise PriceAuthorityError("validated commercial price project scope changed")
+    expected_kind = (CommercialAuthorityKind.CUSTOMER_PROVIDER_TERMS.value
+                     if member_authority == "CUSTOMER_AUTHORIZED"
+                     else CommercialAuthorityKind.JOUS_CUSTOMER_OFFER.value
+                     if member_authority == "JOUS_QUALIFIED" else None)
+    if identity.authority_kind != expected_kind:
+        raise PriceAuthorityError("validated commercial authority kind changed")
+    if (identity.route_id, identity.route_version, identity.supplier_id,
+        identity.logical_model_id) != (
+        getattr(route, "route_id", None), getattr(route, "version", 1),
+        getattr(route, "supplier_id", None), getattr(route, "logical_model_id", None)):
+        raise PriceAuthorityError("validated commercial price no longer matches dispatch route")
+    if (identity.service_tier != decision.get("service_tier")
+            or identity.logical_model_version != decision.get("logical_model_version")):
+        raise PriceAuthorityError("validated commercial price no longer matches RouteDecision scope")
+    if (identity.authority_id, identity.authority_version, identity.authority_digest,
+        identity.customer_effective_cost_usd) != (
+        decision.get("customer_price_authority_id"),
+        decision.get("customer_price_authority_version"), persisted_digest, amount):
+        raise PriceAuthorityError("validated commercial price no longer matches RouteDecision")

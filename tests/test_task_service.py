@@ -2,6 +2,8 @@ import unittest
 from unittest.mock import AsyncMock,patch
 from types import SimpleNamespace
 from uuid import uuid4
+from datetime import datetime, timezone
+from decimal import Decimal
 from jous_api.task_permissions import authorize_project
 from jous_api.identity import AccessDenied,RequestIdentity
 from jous_api.permissions import permits
@@ -9,6 +11,70 @@ from jous_api.task_context import validate_claim
 from test_execution_service import Store,data,fake_economic_components
 from jous_api.execution_service import ExecutionService
 from jous_supply.contracts import Outcome
+from jous_api.task_service import validate_route_decision_snapshot_binding
+
+
+class RouteDecisionCEPCReloadBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.decided = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        self.row = {
+            "decided_at": self.decided, "input_token_bound": 100,
+            "output_allowance": 200, "customer_price_authority_id": "price-1",
+            "customer_price_authority_version": 2, "customer_price_authority_digest": b"p" * 32,
+            "customer_effective_cost_usd": Decimal("0.012000000000"),
+        }
+        self.snapshot = {
+            "decision_time": "2026-12-01T00:00:00Z", "input_token_bound": 100,
+            "output_allowance": 200,
+            "economic_objective": {
+                "objective_id": "CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1",
+                "objective_version": 1, "currency": "USD",
+                "ranking_tuple": ["customer_effective_cost_usd", "supplier_id", "route_id", "route_version"],
+            },
+            "selected": {
+                "customer_price_authority_id": "price-1", "customer_price_authority_version": 2,
+                "customer_price_authority_digest": (b"p" * 32).hex(),
+                "customer_effective_cost_usd": "0.012",
+            },
+        }
+
+    def test_auto_relational_binding_must_match_hash_verified_snapshot(self):
+        validate_route_decision_snapshot_binding(self.row, self.snapshot, ({}, object()))
+
+    def test_auto_relational_identity_objective_amount_and_bounds_mismatch_fail(self):
+        from copy import deepcopy
+        mutations = (
+            ("customer_price_authority_id", "other"),
+            ("customer_price_authority_version", 3),
+            ("customer_price_authority_digest", b"x" * 32),
+            ("customer_effective_cost_usd", Decimal("0.013")),
+            ("input_token_bound", 101), ("output_allowance", 201),
+        )
+        for column, value in mutations:
+            row = dict(self.row); row[column] = value
+            with self.subTest(column=column), self.assertRaises(ValueError):
+                validate_route_decision_snapshot_binding(row, self.snapshot, ({}, object()))
+        snapshot = deepcopy(self.snapshot)
+        snapshot["economic_objective"]["objective_version"] = True
+        with self.assertRaises(ValueError):
+            validate_route_decision_snapshot_binding(self.row, snapshot, ({}, object()))
+        snapshot = deepcopy(self.snapshot)
+        snapshot["decision_time"] = "2026-12-02T00:00:00Z"
+        with self.assertRaises(ValueError):
+            validate_route_decision_snapshot_binding(self.row, snapshot, ({}, object()))
+
+    def test_legacy_non_auto_requires_no_cepc_binding_and_rejects_partial_binding(self):
+        from copy import deepcopy
+        row = dict(self.row)
+        for name in ("customer_price_authority_id", "customer_price_authority_version",
+                     "customer_price_authority_digest", "customer_effective_cost_usd"):
+            row[name] = None
+        snapshot = {"decision_time": "2026-12-01T00:00:00Z", "input_token_bound": 100,
+                    "output_allowance": 200, "selected": {"route_id": "legacy"}}
+        validate_route_decision_snapshot_binding(row, snapshot, None)
+        altered = deepcopy(snapshot); altered["economic_objective"] = {"objective_id": "CEPC"}
+        with self.assertRaises(ValueError):
+            validate_route_decision_snapshot_binding(row, altered, None)
 
 
 class PermissionTests(unittest.IsolatedAsyncioTestCase):

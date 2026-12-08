@@ -8,7 +8,8 @@ from uuid import uuid4
 from jous_api.customer_commercial_price_authority import (
     CommercialAuthorityKind, CommercialEvidenceType, CustomerCommercialPriceVersion,
     PriceAuthorityError, PriceAuthorityEvent, PriceEventKind, PriceIdentity,
-    select_price_version, validate_price_for_dispatch,
+    select_price_version, validate_exact_price_authority_for_dispatch,
+    validate_price_for_dispatch,
 )
 
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
@@ -167,6 +168,99 @@ class CustomerCommercialPriceAuthorityTests(unittest.TestCase):
             self.select([p], events=[revoke])
         with self.assertRaises(PriceAuthorityError):
             validate_price_for_dispatch(p, at=NOW, events=[revoke], selected_at=NOW - timedelta(seconds=1))
+
+
+class ExactDispatchPriceValidationTests(unittest.IsolatedAsyncioTestCase):
+    async def validate(self, authority, *, at=NOW, selected_at=NOW - timedelta(minutes=1),
+                       events=(), versions=None, **changes):
+        class Source:
+            calls = 0
+            async def customer_commercial_price_dispatch_inputs(self, authority_id, authority_version, org):
+                self.calls += 1
+                self.key = (authority_id, authority_version, org)
+                return tuple(versions if versions is not None else (authority,)), tuple(events)
+        source = Source()
+        kwargs = dict(
+            authority_id=authority.identity.authority_id,
+            authority_version=authority.identity.version,
+            authority_digest=authority.authority_digest,
+            customer_effective_cost_usd=authority.cepc(1000, 1000),
+            organization_id=ORG, project_id=PROJECT,
+            logical_model_id="jous.text.general.v1", logical_model_version=1,
+            supplier_id="supplier-a", route_id="route-a", route_version=1,
+            supply_authority="CUSTOMER_AUTHORIZED", service_tier="standard",
+            input_token_bound=1000, output_allowance=1000,
+            selected_at=selected_at, at=at,
+        )
+        kwargs.update(changes)
+        result = await validate_exact_price_authority_for_dispatch(source, **kwargs)
+        self.assertEqual(source.calls, 1)
+        return result
+
+    async def test_exact_valid_authority_returns_immutable_dispatch_evidence(self):
+        p = version(authority_id="exact", project_id=PROJECT)
+        result = await self.validate(p)
+        self.assertEqual(result.authority_id, "exact")
+        self.assertEqual(result.customer_effective_cost_usd, p.cepc(1000, 1000))
+        with self.assertRaises(FrozenInstanceError):
+            result.route_id = "other"
+
+    async def test_missing_digest_version_amount_and_identity_fail_closed(self):
+        p = version(authority_id="exact", project_id=PROJECT)
+        for changes in (
+            {"authority_id": "substituted"}, {"authority_digest": "b" * 64},
+            {"authority_version": 2},
+            {"customer_effective_cost_usd": Decimal("999")},
+            {"organization_id": "other-org"}, {"supplier_id": "other"},
+            {"project_id": "other-project"}, {"logical_model_id": "other-model"},
+            {"logical_model_version": 2}, {"route_id": "other-route"},
+            {"route_version": 2},
+            {"supply_authority": "JOUS_QUALIFIED"}, {"service_tier": "premium"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(PriceAuthorityError):
+                await self.validate(p, **changes)
+
+    async def test_missing_or_ambiguous_exact_source_fails_closed(self):
+        p = version(authority_id="exact")
+        for rows in ((), (p, p)):
+            with self.subTest(count=len(rows)), self.assertRaises(PriceAuthorityError):
+                await self.validate(p, versions=rows)
+        with self.assertRaises(PriceAuthorityError):
+            await self.validate(p, versions=(object(),))
+
+    async def test_revocation_expiry_and_not_yet_effective_fail_closed(self):
+        p = version(authority_id="exact", valid_until=NOW + timedelta(minutes=5))
+        revoked = PriceAuthorityEvent("revoke", PriceEventKind.REVOKED, "exact", 1,
+            p.authority_digest, NOW, "withdrawn", "c" * 64)
+        with self.assertRaises(PriceAuthorityError):
+            await self.validate(p, events=(revoked,))
+        with self.assertRaises(PriceAuthorityError):
+            await self.validate(p, at=NOW + timedelta(minutes=5))
+        future = version(authority_id="future", effective_from=NOW + timedelta(minutes=1))
+        with self.assertRaises(PriceAuthorityError):
+            await self.validate(future)
+
+    async def test_superseded_old_price_is_honored_only_inside_explicit_window(self):
+        old = version(authority_id="schedule", valid_until=NOW + timedelta(days=3))
+        new = version(authority_id="schedule", version_number=2, effective_from=NOW + timedelta(hours=1))
+        event = PriceAuthorityEvent("supersede", PriceEventKind.SUPERSEDED_FOR_NEW_SELECTION,
+            "schedule", 1, old.authority_digest, NOW, "replacement", "d" * 64,
+            "schedule", 2, new.authority_digest, NOW + timedelta(hours=1),
+            NOW + timedelta(hours=2))
+        result = await self.validate(old, events=(event,), versions=(old, new))
+        self.assertEqual(result.authority_version, 1)
+        with self.assertRaises(PriceAuthorityError):
+            await self.validate(old, at=NOW + timedelta(hours=2), events=(event,), versions=(old, new))
+        with self.assertRaises(PriceAuthorityError):
+            await self.validate(old, at=NOW + timedelta(hours=1),
+                selected_at=NOW + timedelta(hours=1), events=(event,), versions=(old, new))
+
+    async def test_newer_version_without_supersession_never_substitutes(self):
+        old = version(authority_id="schedule")
+        new = version(authority_id="schedule", version_number=2, effective_from=NOW)
+        result = await self.validate(old, versions=(old, new))
+        self.assertEqual(result.authority_version, 1)
+        self.assertEqual(result.authority_digest, old.authority_digest)
 
     def test_migration_encodes_distinct_cepc_binding_and_no_runtime_writes(self):
         migration = (Path(__file__).resolve().parents[1] / "services/api/migrations/versions/0018_customer_commercial_price_authority.py").read_text()

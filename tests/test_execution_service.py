@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from fastapi import HTTPException
 from jous_api.identity import AccessDenied
 from jous_api.task_api import SubmitTask
@@ -29,6 +29,7 @@ class Store:
             "supplier_id":HF_ROUTE.supplier_id,"route_id":HF_ROUTE.route_id,"route_version":1,
             "credential_authority_ref":"ACCOUNT_A"}
         self.denied=set(); self.uncertain=False; self.fail_finalize=False
+        self.dispatch_price_versions=(); self.dispatch_price_events=(); self.commercial_price_dispatch_calls=0
         self.lock=asyncio.Lock()
 
     @asynccontextmanager
@@ -99,6 +100,10 @@ class Store:
     async def dispatch_context(self,task):
         if callable(self.decision): return self.decision(task),self.funding_authority
         return self.decision,self.funding_authority
+    async def customer_commercial_price_dispatch_inputs(self,authority_id,authority_version,organization_id):
+        self.commercial_price_dispatch_calls+=1
+        self.events.append("commercial_price_dispatch")
+        return self.dispatch_price_versions,self.dispatch_price_events
     async def finalize(self,task,outcome):
         if self.fail_finalize:raise RuntimeError('Finalization unavailable')
         if task.id in self.outcomes:raise RuntimeError('Duplicate terminal outcome')
@@ -218,6 +223,7 @@ async def auto_execution_fixture(*, deny_dispatch_authority=False,
             created_at=at - timedelta(days=1),
             valid_until=at + timedelta(days=1),
         )
+        store.dispatch_price_versions = (version,)
         return (version,), ()
     selector = ServerRouteSelector(candidate_source, mode=RouteSelectionMode.AUTO,
         authorized_universe_source=universe_source, supply_authority_source=current_source,
@@ -235,6 +241,9 @@ async def auto_execution_fixture(*, deny_dispatch_authority=False,
             "dispatch_claim_id": task.dispatch_claim_id,
             "logical_model_id": values["logical_model_id"],
             "logical_model_version": values["logical_model_version"],
+            "service_tier": values["service_tier"], "decided_at": values["decided_at"],
+            "input_token_bound": values["input_token_bound"],
+            "output_allowance": values["output_allowance"],
             "selected_route_id": values["selected_route_id"],
             "selected_route_version": values["selected_route_version"],
             "pricing_version_id": values["pricing_version_id"],
@@ -275,9 +284,11 @@ async def auto_execution_fixture(*, deny_dispatch_authority=False,
         events.append("provider")
         return Outcome("succeeded", response_text="synthetic", usage_status="unavailable",
                        credential_authority_ref=credential.credential_authority_ref)
+    def admission(route):
+        events.append("admission")
     service = ExecutionService(store, SimpleNamespace(execute=AsyncMock(side_effect=execute)),
         route_selector=selector, credential_resolver=Resolver(), economic_authorizer=Authorizer(),
-        admission=lambda route: None)
+        admission=admission)
     return service, store, events, source_calls
 
 
@@ -298,18 +309,51 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['execution']['response_text'],'Actual mock result')
         self.assertEqual(len(self.store.rows),1);self.assertEqual(len(self.store.outcomes),1)
         self.assertNotIn('organization_id',result);self.assertNotIn('provider_response_id',result['execution'])
+        self.assertEqual(self.store.commercial_price_dispatch_calls, 0)
 
     async def test_auto_dispatch_revalidates_once_before_e1c_credentials_and_provider(self):
         service, store, events, source_calls = await auto_execution_fixture()
-        result = await service.submit('mapped', store.project.id, data())
+        from jous_api import auto_dispatch_continuity
+        original_final_check = auto_dispatch_continuity.assert_final_dispatch_identity
+        def final_check(*args, **kwargs):
+            events.append("final_identity")
+            return original_final_check(*args, **kwargs)
+        with patch.object(auto_dispatch_continuity, "assert_final_dispatch_identity", final_check):
+            result = await service.submit('mapped', store.project.id, data())
         self.assertEqual(result['execution']['response_text'], 'synthetic')
         dispatch_check = events.index('current_authority', events.index('persist') + 1)
+        price_check = events.index('commercial_price_dispatch')
+        admission_check = events.index('admission', events.index('persist') + 1)
+        self.assertLess(dispatch_check, price_check)
+        self.assertLess(price_check, events.index('e1c'))
+        self.assertLess(price_check, admission_check)
+        self.assertLess(admission_check, events.index('e1c'))
         self.assertLess(dispatch_check, events.index('e1c'))
         self.assertLess(events.index('e1c'), events.index('credential'))
-        self.assertLess(events.index('credential'), events.index('provider'))
+        self.assertLess(events.index('credential'), events.index('final_identity'))
+        self.assertLess(events.index('final_identity'), events.index('provider'))
         self.assertEqual(len(source_calls), 2)  # selection validation plus one dispatch revalidation
         self.assertEqual(sum(event == 'current_authority' for event in events[dispatch_check:]), 1)
+        self.assertEqual(store.commercial_price_dispatch_calls, 1)
+        self.assertEqual(events.count("commercial_price"), 1)
+        self.assertNotIn("evaluate", events[events.index("persist") + 1:])
         self.assertLess(events.index('commercial_price'), events.index('persist'))
+
+    async def test_missing_exact_dispatch_authority_denies_without_fallback(self):
+        service, store, events, _ = await auto_execution_fixture()
+        persisted_context = store.dispatch_context
+        async def missing_price(task):
+            decision, authority = await persisted_context(task)
+            store.dispatch_price_versions = ()
+            return decision, authority
+        store.dispatch_context = missing_price
+        result = await service.submit('mapped', store.project.id, data())
+        self.assertEqual(result['execution']['status'], 'known_error')
+        self.assertEqual(store.commercial_price_dispatch_calls, 1)
+        self.assertNotIn('admission', events[events.index('persist') + 1:])
+        self.assertNotIn('e1c', events)
+        self.assertNotIn('credential', events)
+        self.assertNotIn('provider', events)
 
     async def test_auto_without_commercial_price_authority_fails_before_e1c_credentials_and_provider(self):
         service, store, events, _ = await auto_execution_fixture(
@@ -319,6 +363,51 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.status_code, 503)
         self.assertIn('commercial_price', events)
         self.assertNotIn('persist', events)
+        self.assertNotIn('e1c', events)
+        self.assertNotIn('credential', events)
+        self.assertNotIn('provider', events)
+
+    async def test_dispatch_price_authority_revocation_denies_before_e1c_credentials_and_provider(self):
+        from jous_api.customer_commercial_price_authority import PriceAuthorityEvent, PriceEventKind
+        service, store, events, _ = await auto_execution_fixture()
+        persisted_context = store.dispatch_context
+        async def revoked_context(task):
+            decision, authority = await persisted_context(task)
+            price = store.dispatch_price_versions[0]
+            store.dispatch_price_events = (PriceAuthorityEvent(
+                "dispatch-revocation", PriceEventKind.REVOKED,
+                price.identity.authority_id, price.identity.version, price.authority_digest,
+                datetime.now(timezone.utc) - timedelta(seconds=1), "fixture-revocation", "e" * 64),)
+            return decision, authority
+        store.dispatch_context = revoked_context
+        result = await service.submit('mapped', store.project.id, data())
+        self.assertEqual(result['execution']['status'], 'known_error')
+        self.assertEqual(store.commercial_price_dispatch_calls, 1)
+        self.assertNotIn('e1c', events)
+        self.assertNotIn('credential', events)
+        self.assertNotIn('provider', events)
+
+    async def test_dispatch_never_substitutes_newer_price_or_reranks(self):
+        from dataclasses import replace
+        service, store, events, _ = await auto_execution_fixture()
+        persisted_context = store.dispatch_context
+        async def alternate_only(task):
+            decision, authority = await persisted_context(task)
+            exact = store.dispatch_price_versions[0]
+            alternate = replace(
+                exact,
+                identity=replace(exact.identity, authority_id="newer-cheaper-offer", version=2),
+                input_rate_per_million=exact.input_rate_per_million / 2,
+                authority_digest=None,
+            )
+            store.dispatch_price_versions = (alternate,)
+            return decision, authority
+        store.dispatch_context = alternate_only
+        result = await service.submit('mapped', store.project.id, data())
+        self.assertEqual(result['execution']['status'], 'known_error')
+        self.assertEqual(store.commercial_price_dispatch_calls, 1)
+        self.assertEqual(sum(event == 'evaluate' for event in events), 2)  # setup plus selection; none at dispatch
+        self.assertNotIn('evaluate', events[events.index('persist') + 1:])
         self.assertNotIn('e1c', events)
         self.assertNotIn('credential', events)
         self.assertNotIn('provider', events)

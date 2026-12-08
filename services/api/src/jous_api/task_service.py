@@ -1,6 +1,7 @@
 """Append-only task storage. Each unit owns one short authorized transaction."""
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 import hashlib
 from sqlalchemy import select, tuple_
@@ -14,6 +15,81 @@ from .task_context import canonical, bounded, validate_claim
 from .usage_events import normalize_execution, persist_usage_event
 from sqlalchemy import text
 from types import SimpleNamespace
+
+
+def _snapshot_decimal(value):
+    if not isinstance(value, str):
+        raise ValueError("snapshot CEPC amount must be an exact decimal string")
+    try:
+        amount = Decimal(value)
+    except (InvalidOperation, ValueError):
+        raise ValueError("snapshot CEPC amount is malformed") from None
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("snapshot CEPC amount is invalid")
+    from .route_economics import canonical_decimal
+    if canonical_decimal(amount) != value:
+        raise ValueError("snapshot CEPC amount is not canonical")
+    return amount
+
+
+def _database_decimal(value):
+    if isinstance(value, (bool, float)):
+        raise ValueError("database CEPC amount must be exact numeric")
+    try:
+        amount = value if isinstance(value, Decimal) else Decimal(value)
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError("database CEPC amount is malformed") from None
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("database CEPC amount is invalid")
+    return amount
+
+
+def _price_event_runtime_id(row):
+    # event_id is intentionally not selected: migration 0018 grants runtime
+    # access only to the event authority/lifecycle evidence columns.
+    return f"{row['authority_id']}:{row['authority_version']}:{row['event_kind']}"
+
+
+def validate_route_decision_snapshot_binding(row, snapshot, auto_provenance) -> None:
+    """Require relational bounds and CEPC authority to match hashed decision evidence."""
+    from .route_economics import EconomicObjective
+    snapshot_time = datetime.fromisoformat(snapshot["decision_time"].replace("Z", "+00:00"))
+    if (snapshot_time != row["decided_at"]
+            or type(snapshot.get("input_token_bound")) is not int
+            or snapshot["input_token_bound"] != row["input_token_bound"]
+            or type(snapshot.get("output_allowance")) is not int
+            or snapshot["output_allowance"] != row["output_allowance"]):
+        raise ValueError("RouteDecision snapshot bounds or decision time disagree")
+    relational_cepc = tuple(row[name] for name in (
+        "customer_price_authority_id", "customer_price_authority_version",
+        "customer_price_authority_digest", "customer_effective_cost_usd"))
+    selected = snapshot.get("selected")
+    objective = snapshot.get("economic_objective")
+    if auto_provenance is not None:
+        expected_objective = {
+            "objective_id": EconomicObjective.CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1.value,
+            "objective_version": 1, "currency": "USD",
+            "ranking_tuple": ["customer_effective_cost_usd", "supplier_id", "route_id", "route_version"],
+        }
+        if (not isinstance(selected, dict) or not isinstance(objective, dict)
+                or objective != expected_objective
+                or type(objective.get("objective_version")) is not int
+                or any(value is None for value in relational_cepc)
+                or type(relational_cepc[1]) is not int
+                or relational_cepc[1] < 1
+                or type(selected.get("customer_price_authority_version")) is not int
+                or selected.get("customer_price_authority_id") != str(relational_cepc[0])
+                or selected.get("customer_price_authority_version") != relational_cepc[1]
+                or selected.get("customer_price_authority_digest") != bytes(relational_cepc[2]).hex()
+                or _snapshot_decimal(selected.get("customer_effective_cost_usd")) !=
+                   _database_decimal(relational_cepc[3])):
+            raise ValueError("AUTO CEPC snapshot and relational binding disagree")
+    elif (any(value is not None for value in relational_cepc)
+          or objective is not None
+          or isinstance(selected, dict) and any(name in selected for name in (
+              "customer_price_authority_id", "customer_price_authority_version",
+              "customer_price_authority_digest", "customer_effective_cost_usd"))):
+        raise ValueError("CEPC evidence is not bound to AUTO provenance")
 
 
 def request_hash(data, *, selected_route_id=None):
@@ -243,7 +319,7 @@ class SQLUnit:
             authority_digest=hexdigest(row["authority_digest"]),
         ) for row in prices)
         events_rows = (await self.session.execute(text("""SELECT
-            e.event_id,e.authority_id,e.authority_version,e.authority_digest,e.event_kind,e.occurred_at,
+            e.authority_id,e.authority_version,e.authority_digest,e.event_kind,e.occurred_at,
             e.replacement_authority_id,e.replacement_authority_version,e.replacement_authority_digest,
             e.effective_boundary,e.dispatch_honor_until,e.evidence_reference,e.evidence_digest
           FROM public.customer_commercial_price_events e
@@ -258,7 +334,7 @@ class SQLUnit:
               "route_id": route_id, "route_version": route_version, "project_id": project_id,
           })).mappings().all()
         events = tuple(PriceAuthorityEvent(
-            event_id=str(row["event_id"]), kind=PriceEventKind(row["event_kind"]),
+            event_id=_price_event_runtime_id(row), kind=PriceEventKind(row["event_kind"]),
             authority_id=str(row["authority_id"]), authority_version=row["authority_version"],
             authority_digest=hexdigest(row["authority_digest"]), occurred_at=row["occurred_at"],
             evidence_reference=row["evidence_reference"], evidence_digest=hexdigest(row["evidence_digest"]),
@@ -269,11 +345,108 @@ class SQLUnit:
         ) for row in events_rows)
         return versions, events
 
+    async def customer_commercial_price_dispatch_inputs(
+        self, authority_id, authority_version, organization_id,
+    ):
+        """Load one exact immutable price version and its lifecycle evidence for dispatch."""
+        from .customer_commercial_price_authority import (
+            CommercialAuthorityKind, CommercialEvidenceType, CustomerCommercialPriceVersion,
+            PriceAuthorityEvent, PriceEventKind, PriceIdentity,
+        )
+        columns = """authority_id,authority_version,authority_digest,organization_id,project_id,
+            logical_model_id,logical_model_version,supplier_id,route_id,route_version,
+            supply_authority,authority_kind,service_tier,billing_basis,currency,
+            input_rate_per_million,cached_input_rate_per_million,output_rate_per_million,
+            request_fee_applicable,customer_request_fee_usd,fee_basis_verified,
+            source_id,source_version,evidence_type,evidence_reference,evidence_digest,
+            approval_status,approved_by,approved_at,effective_from,valid_until,created_at"""
+        rows = (await self.session.execute(text(f"""SELECT {columns}
+          FROM public.customer_commercial_price_versions
+          WHERE authority_id=:authority_id AND authority_version=:authority_version
+            AND organization_id=:organization_id"""), {
+                "authority_id": authority_id, "authority_version": authority_version,
+                "organization_id": organization_id,
+            })).mappings().all()
+        if len(rows) != 1:
+            return (), ()
+        events_rows = (await self.session.execute(text("""SELECT
+            authority_id,authority_version,authority_digest,event_kind,occurred_at,
+            replacement_authority_id,replacement_authority_version,replacement_authority_digest,
+            effective_boundary,dispatch_honor_until,evidence_reference,evidence_digest
+          FROM public.customer_commercial_price_events
+          WHERE authority_id=:authority_id AND authority_version=:authority_version"""), {
+              "authority_id": authority_id, "authority_version": authority_version,
+          })).mappings().all()
+        replacement_keys = {
+            (row["replacement_authority_id"], row["replacement_authority_version"],
+             bytes(row["replacement_authority_digest"]))
+            for row in events_rows if row["replacement_authority_id"] is not None
+        }
+        versions_rows = list(rows)
+        for replacement_id, replacement_version, replacement_digest in replacement_keys:
+            replacement = (await self.session.execute(text(f"""SELECT {columns}
+              FROM public.customer_commercial_price_versions
+              WHERE authority_id=:authority_id AND authority_version=:authority_version
+                AND authority_digest=:authority_digest AND organization_id=:organization_id"""), {
+                    "authority_id": replacement_id, "authority_version": replacement_version,
+                    "authority_digest": replacement_digest, "organization_id": organization_id,
+                })).mappings().all()
+            if len(replacement) != 1:
+                return (), ()
+            versions_rows.extend(replacement)
+
+        def make_version(row):
+            return CustomerCommercialPriceVersion(
+                identity=PriceIdentity(
+                    authority_id=str(row["authority_id"]), version=row["authority_version"],
+                    organization_id=str(row["organization_id"]),
+                    project_id=None if row["project_id"] is None else str(row["project_id"]),
+                    logical_model_id=row["logical_model_id"],
+                    logical_model_version=row["logical_model_version"],
+                    supplier_id=row["supplier_id"], route_id=row["route_id"],
+                    route_version=row["route_version"], supply_authority=row["supply_authority"],
+                    authority_kind=CommercialAuthorityKind(row["authority_kind"])),
+                service_tier=row["service_tier"], billing_basis=row["billing_basis"],
+                currency=row["currency"], input_rate_per_million=row["input_rate_per_million"],
+                cached_input_rate_per_million=row["cached_input_rate_per_million"],
+                output_rate_per_million=row["output_rate_per_million"],
+                request_fee_usd=row["customer_request_fee_usd"],
+                request_fee_applicable=row["request_fee_applicable"],
+                fee_basis_verified=row["fee_basis_verified"], source_id=row["source_id"],
+                source_version=row["source_version"], evidence_reference=row["evidence_reference"],
+                evidence_digest=bytes(row["evidence_digest"]).hex(),
+                evidence_type=CommercialEvidenceType(row["evidence_type"]),
+                approved=row["approval_status"] == "APPROVED", approved_by=row["approved_by"],
+                approved_at=row["approved_at"], effective_from=row["effective_from"],
+                valid_until=row["valid_until"], created_at=row["created_at"],
+                authority_digest=bytes(row["authority_digest"]).hex(),
+            )
+
+        versions = tuple(make_version(row) for row in versions_rows)
+        events = tuple(PriceAuthorityEvent(
+            event_id=_price_event_runtime_id(row), kind=PriceEventKind(row["event_kind"]),
+            authority_id=str(row["authority_id"]), authority_version=row["authority_version"],
+            authority_digest=bytes(row["authority_digest"]).hex(), occurred_at=row["occurred_at"],
+            evidence_reference=row["evidence_reference"],
+            evidence_digest=bytes(row["evidence_digest"]).hex(),
+            replacement_id=None if row["replacement_authority_id"] is None else
+                str(row["replacement_authority_id"]),
+            replacement_version=row["replacement_authority_version"],
+            replacement_digest=None if row["replacement_authority_digest"] is None else
+                bytes(row["replacement_authority_digest"]).hex(),
+            effective_boundary=row["effective_boundary"],
+            dispatch_honor_until=row["dispatch_honor_until"],
+        ) for row in events_rows)
+        return versions, events
+
     async def dispatch_context(self, task):
         """Read the exact persisted decision and bound non-secret authority in the auth transaction."""
         result = await self.session.execute(text("""SELECT
             d.task_id,d.organization_id,d.project_id,d.actor_user_id,d.dispatch_claim_id,
            d.logical_model_id,d.logical_model_version,d.selected_route_id,d.selected_route_version,
+           d.service_tier,d.decided_at,d.customer_price_authority_id,
+           d.customer_price_authority_version,d.customer_price_authority_digest,
+           d.customer_effective_cost_usd,d.input_token_bound,d.output_allowance,
            d.pricing_version_id,d.funding_authority_id,d.funding_authority_version,d.funding_authority_digest,
            d.decision_snapshot,d.snapshot_sha256,
             p.pricing_version_id AS pricing_authority_id,p.route_id AS pricing_route_id,
@@ -307,11 +480,15 @@ class SQLUnit:
                 return None, None
             from .auto_dispatch_continuity import validate_provenance
             auto_provenance = validate_provenance(task.request_parameters, snapshot)
+            validate_route_decision_snapshot_binding(row, snapshot, auto_provenance)
         except (AttributeError, TypeError, ValueError, UnicodeError):
             return None, None
         decision = {name: row[name] for name in (
             "task_id","organization_id","project_id","actor_user_id","dispatch_claim_id",
             "logical_model_id","logical_model_version","selected_route_id","selected_route_version",
+            "service_tier","decided_at","customer_price_authority_id",
+            "customer_price_authority_version","customer_price_authority_digest",
+            "customer_effective_cost_usd","input_token_bound","output_allowance","decision_snapshot",
             "pricing_version_id","funding_authority_id","funding_authority_version","funding_authority_digest")}
         decision.update({name: row[name] for name in (
             "pricing_authority_id","pricing_route_id","pricing_route_version","pricing_status","pricing_is_revoked")})

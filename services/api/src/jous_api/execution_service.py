@@ -1,6 +1,7 @@
 """Single dispatch ownership; no retries, no recovery redispatch, no I/O in DB scope."""
 import time
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 from dataclasses import asdict
@@ -225,6 +226,7 @@ class ExecutionService:
             credential = None
             selected_adapter = None
             plan = None
+            validated_commercial_price = None
             openai_auth_request = None
             openai_system = openai_user = None
             async with self.store.unit(principal,project_id,execute=True) as unit:
@@ -254,8 +256,64 @@ class ExecutionService:
                     validator = getattr(self.route_selector, "validate_dispatch_member", None)
                     if not callable(validator):
                         raise DispatchAuthorityError("AUTO current-authority source is unavailable")
-                    # One current-policy/commercial lookup before E1C and credentials.
+                    # Revalidate supply first, then the exact selected customer price before E1C.
                     validator(validated_auto_member, decision.get("logical_model_version"))
+                    from .customer_commercial_price_authority import (
+                        PriceAuthorityError, validate_exact_price_authority_for_dispatch,
+                    )
+                    try:
+                        snapshot = json.loads(decision["decision_snapshot"])
+                        selected = snapshot["selected"]
+                        objective = snapshot["economic_objective"]
+                        if (objective.get("objective_id") !=
+                                "CUSTOMER_EFFECTIVE_PRE_DISPATCH_COST_V1"
+                                or type(objective.get("objective_version")) is not int
+                                or objective.get("objective_version") != 1
+                                or objective.get("currency") != "USD"):
+                            raise PriceAuthorityError("AUTO CEPC objective is unavailable")
+                        validated_commercial_price = await validate_exact_price_authority_for_dispatch(
+                            unit,
+                            authority_id=str(decision["customer_price_authority_id"]),
+                            authority_version=decision["customer_price_authority_version"],
+                            authority_digest=bytes(decision["customer_price_authority_digest"]).hex(),
+                            customer_effective_cost_usd=decision["customer_effective_cost_usd"],
+                            organization_id=str(task.organization_id), project_id=str(task.project_id),
+                            logical_model_id=task.logical_model_id,
+                            logical_model_version=decision["logical_model_version"],
+                            supplier_id=validated_auto_member.supplier_id,
+                            route_id=validated_auto_member.route_id,
+                            route_version=validated_auto_member.route_version,
+                            supply_authority=validated_auto_member.supply_authority.value,
+                            service_tier=decision["service_tier"],
+                            input_token_bound=decision["input_token_bound"],
+                            output_allowance=decision["output_allowance"],
+                            selected_at=decision["decided_at"], at=self.clock(),
+                        )
+                        if (selected.get("route_id") != validated_commercial_price.route_id
+                                or selected.get("route_version") != validated_commercial_price.route_version
+                                or selected.get("customer_price_authority_id") != validated_commercial_price.authority_id
+                                or selected.get("customer_price_authority_version") != validated_commercial_price.authority_version
+                                or selected.get("customer_price_authority_digest") != validated_commercial_price.authority_digest):
+                            raise PriceAuthorityError("selected snapshot price identity mismatch")
+                        evaluations = snapshot.get("candidate_evaluations")
+                        if not isinstance(evaluations, list):
+                            raise PriceAuthorityError("AUTO candidate evidence is malformed")
+                        matched = [item for item in evaluations if isinstance(item, dict)
+                                   and item.get("route_id") == validated_commercial_price.route_id
+                                   and item.get("route_version") == validated_commercial_price.route_version
+                                   and item.get("supplier_id") == validated_commercial_price.supplier_id]
+                        auto_cepc = matched[0].get("auto_cepc") if len(matched) == 1 else None
+                        if (not isinstance(auto_cepc, dict)
+                                or auto_cepc.get("authorized_member_digest") !=
+                                   decision["auto_continuity"].get("authorized_member_sha256")
+                                or auto_cepc.get("price_authority_id") != validated_commercial_price.authority_id
+                                or auto_cepc.get("price_authority_version") != validated_commercial_price.authority_version
+                                or auto_cepc.get("price_authority_digest") != validated_commercial_price.authority_digest
+                                or auto_cepc.get("authority_kind") != validated_commercial_price.authority_kind
+                                or auto_cepc.get("customer_effective_cost_usd") != selected.get("customer_effective_cost_usd")):
+                            raise PriceAuthorityError("AUTO candidate price evidence mismatch")
+                    except (PriceAuthorityError, KeyError, TypeError, ValueError, AttributeError):
+                        raise DispatchAuthorityError("Customer commercial-price authority is unavailable") from None
                 self.admission(plan.route)
                 if plan.route.route_id == 'openai.gpt-6-2-sol.customer-direct.v1':
                     if decision is None or self.openai_responses_credential_resolver is None:
@@ -437,6 +495,18 @@ class ExecutionService:
         if validated_auto_member is not None:
             from .auto_dispatch_continuity import assert_final_dispatch_identity
             assert_final_dispatch_identity(validated_auto_member, task, decision, plan.route)
+        if validated_commercial_price is not None:
+            from .customer_commercial_price_authority import assert_validated_price_identity
+            try:
+                assert_validated_price_identity(
+                    validated_commercial_price, member=validated_auto_member,
+                    task=task, decision=decision, route=plan.route)
+            except ValueError:
+                # No currentness lookup occurs here: this is only a local
+                # continuity assertion after E1C and credential resolution.
+                result, usage_event_id = await self._finalize(principal,project_id,task_id,
+                    Outcome('known_error',error_code='not_dispatched'),operation_end)
+                return SubmissionResult(result,201,economic_usage_event_id=usage_event_id)
         request = ExecutionRequest(system,user,deadline,
             route_id=plan.route.route_id, supplier_id=plan.route.supplier_id,
             supplier_native_model_id=plan.route.supplier_native_model_id,
