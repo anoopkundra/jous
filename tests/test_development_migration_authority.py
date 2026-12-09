@@ -24,13 +24,62 @@ from jous_api.development_migration_authority import (
 )
 from run_development_migration import (
     DevelopmentMigrationHold, _definition_map_matches, _economic_acl_matches,
-    _published_contract, _role_state_matches, _runtime_price_grants_match,
+    _published_contract, _role_snapshot_security_valid, _role_state_matches,
+    _runtime_price_grants_match,
     _security_reader_price_access_denied,
     _run_alembic_and_certify, _verify_exact_catalog_contract,
     execute_operation,
 )
 import run_development_migration as operator_runner
 from jous_api import migration_transport, development_migration_authority
+
+
+_ROLE_ATTRIBUTES = {
+    "anon": (False, False, False, False, False, False, True),
+    "authenticated": (False, False, False, False, False, False, True),
+    "jous_economic_processor": (True, False, False, False, False, False, False),
+    "jous_runtime": (True, False, False, False, False, False, False),
+    "jous_security_reader": (False, False, False, False, False, False, False),
+    "service_role": (False, False, True, False, False, False, True),
+}
+_ROLE_OIDS = {"anon": 16484, "authenticated": 16485, "service_role": 16486,
+              "postgres": 16388, "authenticator": 16487,
+              "supabase_realtime_admin": 17270, "jous_runtime": 17756,
+              "jous_security_reader": 17758, "jous_economic_processor": 34531}
+
+
+def _member(granted, member, *, grantor="supabase_admin", grantor_oid=10,
+            grantor_super=True, admin=True, inherit=False, set_option=False):
+    return (_ROLE_OIDS.get(granted, 19001), _ROLE_OIDS.get(member, 19002), grantor_oid,
+            granted, member, grantor, grantor_super, admin, inherit, set_option)
+
+
+def _role_runtime_memberships():
+    return [_member("jous_runtime", "postgres"),
+            _member("jous_security_reader", "postgres")]
+
+
+def _role_fixture(*, memberships=None, r1=False):
+    rows = [(name, *attributes) for name, attributes in _ROLE_ATTRIBUTES.items()]
+    if memberships is None:
+        memberships = _role_runtime_memberships()
+    if r1:
+        memberships = [
+            _member("anon", "authenticator", admin=False, inherit=False, set_option=True),
+            _member("authenticated", "authenticator", admin=False, inherit=False, set_option=True),
+            _member("service_role", "authenticator", admin=False, inherit=False, set_option=True),
+            _member("anon", "postgres", admin=True, inherit=True, set_option=True),
+            _member("authenticated", "postgres", admin=True, inherit=True, set_option=True),
+            _member("jous_economic_processor", "postgres"),
+            *_role_runtime_memberships(),
+            _member("service_role", "postgres", admin=True, inherit=True, set_option=True),
+            _member("anon", "supabase_realtime_admin", admin=False, inherit=False, set_option=True),
+            _member("authenticated", "supabase_realtime_admin", admin=False, inherit=False,
+                    set_option=True),
+            _member("service_role", "supabase_realtime_admin", admin=False, inherit=False,
+                    set_option=True),
+        ]
+    return {"roles": rows, "memberships": list(memberships)}
 
 
 def operator_issued_authority():
@@ -497,13 +546,278 @@ class ExactCommitGateContractTests(unittest.TestCase):
         self.assertFalse(_economic_acl_matches(_ECONOMIC_PROCESSOR_SELECT, ["SELECT"]))
 
     def test_wrong_role_or_membership_state_is_rejected(self):
-        expected = {"roles": [(f"role_{index}",) for index in range(6)], "memberships": []}
+        expected = _role_fixture()
         self.assertTrue(_role_state_matches(expected, expected))
-        wrong_attributes = {"roles": [*expected["roles"][:-1], ("role_5", "superuser")],
-                           "memberships": []}
+        wrong_attributes = {**expected, "roles": list(expected["roles"])}
+        index = next(i for i, row in enumerate(wrong_attributes["roles"])
+                     if row[0] == "jous_runtime")
+        wrong_attributes["roles"][index] = ("jous_runtime", True, False, True,
+            False, False, False, False)
         self.assertFalse(_role_state_matches(wrong_attributes, expected))
-        wrong_membership = {"roles": expected["roles"], "memberships": [("runtime", "member")]}
+        wrong_membership = {**expected, "memberships": [
+            *_role_runtime_memberships(), _member("postgres", "jous_runtime")
+        ]}
         self.assertFalse(_role_state_matches(wrong_membership, expected))
+
+    def test_r1_membership_matrix_fixture_passes(self):
+        self.assertTrue(_role_snapshot_security_valid(_role_fixture(r1=True)))
+
+    def test_expected_postgres_memberships_for_jous_roles_are_directional(self):
+        memberships = _role_runtime_memberships()
+        self.assertTrue(_role_snapshot_security_valid(_role_fixture(memberships=memberships)))
+        self.assertTrue(_role_snapshot_security_valid(_role_fixture(memberships=[
+            _member("jous_runtime", "postgres"),
+            _member("jous_security_reader", "postgres"),
+        ])))
+        self.assertTrue(_role_snapshot_security_valid(_role_fixture(memberships=
+            _role_runtime_memberships() + [
+                _member("jous_economic_processor", "postgres", grantor_oid=77),
+            ])))
+
+    def test_unrelated_platform_memberships_are_allowed_but_not_required(self):
+        platform = [
+            _member("anon", "authenticator", admin=False, inherit=False, set_option=True),
+            _member("authenticated", "authenticator", admin=False, inherit=False,
+                    set_option=True),
+            _member("service_role", "authenticator", admin=False, inherit=False,
+                    set_option=True),
+            _member("anon", "supabase_realtime_admin", admin=False, inherit=False,
+                    set_option=True),
+        ]
+        self.assertTrue(_role_snapshot_security_valid(_role_fixture(
+            memberships=_role_runtime_memberships() + platform)))
+        self.assertTrue(_role_snapshot_security_valid(_role_fixture(
+            memberships=_role_runtime_memberships())))
+
+    def test_unapproved_membership_into_bypassrls_service_role_is_rejected(self):
+        snapshot = _role_fixture(memberships=_role_runtime_memberships() + [
+            _member("service_role", "unapproved_role")
+        ])
+        self.assertFalse(_role_snapshot_security_valid(snapshot))
+
+    def test_no_protected_jous_role_can_become_member_of_service_role(self):
+        for role in ("jous_runtime", "jous_security_reader", "jous_economic_processor"):
+            with self.subTest(member=role):
+                snapshot = _role_fixture(memberships=_role_runtime_memberships() + [
+                    _member("service_role", role),
+                ])
+                self.assertFalse(_role_snapshot_security_valid(snapshot))
+
+    def test_protected_jous_roles_cannot_be_members_of_other_roles(self):
+        for role in ("jous_runtime", "jous_security_reader", "jous_economic_processor"):
+            with self.subTest(member=role):
+                snapshot = _role_fixture(memberships=_role_runtime_memberships() + [
+                    _member("unauthorized_role", role)
+                ])
+                self.assertFalse(_role_snapshot_security_valid(snapshot))
+
+    def test_runtime_membership_in_economic_processor_is_rejected(self):
+        snapshot = _role_fixture(memberships=_role_runtime_memberships() + [
+            _member("jous_economic_processor", "jous_runtime")
+        ])
+        self.assertFalse(_role_snapshot_security_valid(snapshot))
+
+    def test_only_postgres_may_be_member_of_economic_processor(self):
+        snapshot = _role_fixture(memberships=_role_runtime_memberships() + [
+            _member("jous_economic_processor", "unauthorized_principal")
+        ])
+        self.assertFalse(_role_snapshot_security_valid(snapshot))
+
+    def test_economic_processor_membership_options_are_exact(self):
+        for option_index, bad_value in ((8, True), (9, True)):
+            with self.subTest(option=option_index):
+                row = list(_member("jous_economic_processor", "postgres"))
+                row[option_index] = bad_value
+                snapshot = _role_fixture(memberships=_role_runtime_memberships() + [tuple(row)])
+                self.assertFalse(_role_snapshot_security_valid(snapshot))
+
+    def test_step7_runtime_security_reader_membership_options_and_grantor_are_exact(self):
+        for granted, bad_index, bad_value in (
+            ("jous_runtime", 7, False), ("jous_runtime", 8, True),
+            ("jous_runtime", 9, True), ("jous_security_reader", 2, 88),
+        ):
+            with self.subTest(granted=granted, field=bad_index):
+                row = list(_member(granted, "postgres"))
+                row[bad_index] = bad_value
+                memberships = [m for m in _role_runtime_memberships()
+                               if m[3] != granted] + [tuple(row)]
+                self.assertFalse(_role_snapshot_security_valid(
+                    _role_fixture(memberships=memberships)))
+
+    def test_every_protected_role_attribute_is_exact(self):
+        expected = {
+            "jous_runtime": (True, False, False, False, False, False, False),
+            "jous_security_reader": (False, False, False, False, False, False, False),
+            "jous_economic_processor": (True, False, False, False, False, False, False),
+        }
+        for role, contract in expected.items():
+            with self.subTest(role=role):
+                self.assertTrue(_role_snapshot_security_valid(_role_fixture()))
+                for offset, attribute in enumerate((
+                    "LOGIN", "SUPERUSER", "BYPASSRLS", "CREATEDB", "CREATEROLE",
+                    "REPLICATION", "INHERIT",
+                ), start=1):
+                    roles = list(_role_fixture()["roles"])
+                    index = next(i for i, row in enumerate(roles) if row[0] == role)
+                    changed = list(roles[index])
+                    changed[offset] = not contract[offset - 1]
+                    roles[index] = tuple(changed)
+                    with self.subTest(attribute=attribute):
+                        self.assertFalse(_role_snapshot_security_valid({
+                            **_role_fixture(), "roles": roles,
+                        }))
+
+    def test_processor_admin_option_is_validity_neutral_but_continuity_exact(self):
+        for pre_admin, post_admin in ((False, True), (True, False)):
+            with self.subTest(pre_admin=pre_admin, post_admin=post_admin):
+                prestate = _role_fixture(memberships=_role_runtime_memberships() + [
+                    _member("jous_economic_processor", "postgres", admin=pre_admin),
+                ])
+                poststate = _role_fixture(memberships=_role_runtime_memberships() + [
+                    _member("jous_economic_processor", "postgres", admin=post_admin),
+                ])
+                self.assertTrue(_role_snapshot_security_valid(prestate))
+                self.assertTrue(_role_snapshot_security_valid(poststate))
+                self.assertFalse(_role_state_matches(poststate, prestate))
+
+    def test_independent_postcommit_certifier_rejects_processor_admin_drift(self):
+        from run_development_migration import (
+            _ECONOMIC_PROCESSOR_SELECT, _EVENT_SELECT, _VERSION_SELECT,
+        )
+
+        class Result:
+            def __init__(self, rows=()):
+                self.rows = list(rows)
+
+            def scalars(self):
+                return self
+
+            def all(self):
+                return self.rows
+
+            def __iter__(self):
+                return iter(self.rows)
+
+        class Connection:
+            def execute(self, statement, params=None):
+                sql = str(statement)
+                if "SELECT version_num FROM public.alembic_version" in sql:
+                    return Result([TARGET_REVISION])
+                if "usage_events" in sql and "information_schema.column_privileges" in sql:
+                    if "privilege_type='SELECT'" in sql:
+                        return Result(sorted(_ECONOMIC_PROCESSOR_SELECT))
+                    return Result()
+                if "information_schema.role_table_grants" in sql:
+                    return Result()
+                if "table_name=ANY" in sql and "information_schema.column_privileges" in sql:
+                    return Result([
+                        (table, column, "SELECT")
+                        for table, columns in (
+                            ("customer_commercial_price_versions", _VERSION_SELECT),
+                            ("customer_commercial_price_events", _EVENT_SELECT),
+                        ) for column in columns
+                    ])
+                return Result()
+
+        def scalar(_connection, sql, _params=None):
+            if "jous_security_reader" in sql:
+                return False
+            if "SELECT count(*)=0 FROM public." in sql:
+                return True
+            return True
+
+        for pre_admin, post_admin in ((False, True), (True, False)):
+            with self.subTest(pre_admin=pre_admin, post_admin=post_admin):
+                prestate = _role_fixture(memberships=_role_runtime_memberships() + [
+                    _member("jous_economic_processor", "postgres", admin=pre_admin),
+                ])
+                poststate = _role_fixture(memberships=_role_runtime_memberships() + [
+                    _member("jous_economic_processor", "postgres", admin=post_admin),
+                ])
+                baseline = {
+                    "roles": prestate,
+                    "data": {},
+                    "security": {"relations": [], "columns": []},
+                    "rls_policies": {"rls": [], "policies": []},
+                }
+                with patch("run_development_migration._require"), \
+                     patch("run_development_migration._verify_exact_catalog_contract"), \
+                     patch("run_development_migration._scalar", side_effect=scalar), \
+                     patch("run_development_migration._role_snapshot", return_value=poststate), \
+                     patch("run_development_migration._security_snapshot",
+                           return_value={"relations": [], "columns": []}), \
+                     patch("run_development_migration._rls_policy_snapshot",
+                           return_value={"rls": [], "policies": []}), \
+                     patch("run_development_migration._data_snapshot", return_value={}):
+                    with self.assertRaisesRegex(
+                            DevelopmentMigrationHold, "PREREQUISITE_ROLE_STATE_CHANGED"):
+                        operator_runner.certify_release(
+                            Connection(), baseline=baseline, independent=True)
+
+    def test_membership_snapshot_continuity_fails_on_add_remove_option_or_grantor_change(self):
+        baseline = _role_fixture(r1=True)
+        self.assertTrue(_role_state_matches(baseline, baseline))
+        changed = []
+        minimal = _role_fixture()
+        allowed_addition = _member("authenticated", "authenticator", admin=False,
+                                   inherit=False, set_option=True)
+        post_addition = {**minimal, "memberships": minimal["memberships"] +
+                         [allowed_addition]}
+        self.assertTrue(_role_snapshot_security_valid(minimal))
+        self.assertTrue(_role_snapshot_security_valid(post_addition))
+        self.assertFalse(_role_state_matches(post_addition, minimal))
+        changed.append({**baseline, "memberships": baseline["memberships"] +
+                        [_member("anon", "unrelated_platform_role")]})
+        changed.append({**baseline, "memberships": baseline["memberships"][1:]})
+        option_rows = list(baseline["memberships"])
+        option_row = list(option_rows[0]); option_row[7] = not option_row[7]
+        option_rows[0] = tuple(option_row)
+        changed.append({**baseline, "memberships": option_rows})
+        grantor_rows = list(baseline["memberships"])
+        grantor_row = list(grantor_rows[0]); grantor_row[5] = "changed_grantor"
+        grantor_rows[0] = tuple(grantor_row)
+        changed.append({**baseline, "memberships": grantor_rows})
+        for poststate in changed:
+            with self.subTest(poststate=poststate["memberships"][:1]):
+                self.assertFalse(_role_state_matches(poststate, baseline))
+        # The same equality gate is used on the independent post-commit snapshot.
+        self.assertFalse(_role_state_matches(changed[0], baseline))
+
+    def test_membership_identity_direction_and_each_option_are_compared(self):
+        baseline = _role_fixture(memberships=_role_runtime_memberships() + [
+            _member("jous_economic_processor", "postgres", admin=False),
+        ])
+        processor_index = next(i for i, row in enumerate(baseline["memberships"])
+                               if row[3] == "jous_economic_processor")
+        processor = baseline["memberships"][processor_index]
+        mutations = {
+            "member_oid": (1, processor[1] + 1),
+            "granted_role_oid": (0, processor[0] + 1),
+            "grantor": (5, "different_grantor"),
+            "admin": (7, True),
+            "inherit": (8, True),
+            "set": (9, True),
+        }
+        for field, (index, value) in mutations.items():
+            with self.subTest(field=field):
+                rows = list(baseline["memberships"])
+                changed = list(processor)
+                changed[index] = value
+                rows[processor_index] = tuple(changed)
+                poststate = {**baseline, "memberships": rows}
+                self.assertNotEqual(poststate["memberships"], baseline["memberships"])
+                self.assertFalse(_role_state_matches(poststate, baseline))
+                if field in ("member_oid", "granted_role_oid", "grantor", "admin"):
+                    self.assertTrue(_role_snapshot_security_valid(poststate))
+
+        reversed_membership = list(processor)
+        reversed_membership[0], reversed_membership[1] = processor[1], processor[0]
+        reversed_membership[3], reversed_membership[4] = processor[4], processor[3]
+        reversed_rows = list(baseline["memberships"])
+        reversed_rows[processor_index] = tuple(reversed_membership)
+        reversed_state = {**baseline, "memberships": reversed_rows}
+        self.assertNotEqual(reversed_state["memberships"], baseline["memberships"])
+        self.assertFalse(_role_state_matches(reversed_state, baseline))
 
     def test_runtime_grants_reject_event_id_relation_access_and_extra_columns(self):
         from run_development_migration import _EVENT_SELECT, _VERSION_SELECT

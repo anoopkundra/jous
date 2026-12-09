@@ -73,6 +73,29 @@ _ECONOMIC_PROCESSOR_SELECT = frozenset((
     "route_decision_id", "usage_status", "evidence_sha256", "observed_at",
     "cached_input_tokens",
 ))
+_PROTECTED_ROLE_ATTRIBUTES = {
+    # role name: LOGIN, SUPERUSER, BYPASSRLS, CREATEDB, CREATEROLE,
+    # REPLICATION, INHERIT. These are the published Jous role contracts.
+    "jous_runtime": (True, False, False, False, False, False, False),
+    "jous_security_reader": (False, False, False, False, False, False, False),
+    "jous_economic_processor": (True, False, False, False, False, False, False),
+}
+_OBSERVED_ROLE_NAMES = frozenset((
+    "jous_runtime", "jous_security_reader", "jous_economic_processor",
+    "anon", "authenticated", "service_role",
+))
+_BOOTSTRAP_GRANTOR_OID = 10
+_OPTIONAL_PLATFORM_MEMBERSHIP_OPTIONS = {
+    ("postgres", "anon"): (True, True, True),
+    ("postgres", "authenticated"): (True, True, True),
+    ("postgres", "service_role"): (True, True, True),
+    ("authenticator", "anon"): (False, False, True),
+    ("authenticator", "authenticated"): (False, False, True),
+    ("authenticator", "service_role"): (False, False, True),
+    ("supabase_realtime_admin", "anon"): (False, False, True),
+    ("supabase_realtime_admin", "authenticated"): (False, False, True),
+    ("supabase_realtime_admin", "service_role"): (False, False, True),
+}
 
 
 def _normalize_catalog_sql(value):
@@ -253,7 +276,67 @@ def _economic_acl_matches(select_columns, relation_privileges=(), other_column_p
 
 
 def _role_state_matches(actual, expected):
-    return actual == expected and len(actual.get("roles", ())) == 6 and not actual.get("memberships")
+    return actual == expected and _role_snapshot_security_valid(actual)
+
+
+def _role_snapshot_security_valid(snapshot):
+    """Validate Jous membership direction; unrelated platform grants are not Jous policy."""
+    if not isinstance(snapshot, dict):
+        return False
+    roles = snapshot.get("roles", ())
+    memberships = snapshot.get("memberships", ())
+    if len(roles) != 6:
+        return False
+    by_name = {row[0]: tuple(row[1:]) for row in roles if len(row) == 8}
+    if set(by_name) != _OBSERVED_ROLE_NAMES:
+        return False
+    if any(by_name.get(name) != attrs for name, attrs in _PROTECTED_ROLE_ATTRIBUTES.items()):
+        return False
+
+    # Snapshot row: granted_oid, member_oid, grantor_oid, granted_role,
+    # member_role, grantor, grantor_is_superuser, admin, inherit, set.
+    # The orientation is explicit: member_role -> granted_role.
+    protected_memberships = {name: [] for name in _PROTECTED_ROLE_ATTRIBUTES}
+    for row in memberships:
+        if len(row) != 10:
+            return False
+        (_granted_oid, _member_oid, grantor_oid, granted_role, member_role,
+         grantor, grantor_superuser, admin, inherit, set_option) = row
+        if member_role in protected_memberships:
+            # No protected Jous role may inherit or SET ROLE to another role.
+            return False
+        if granted_role not in protected_memberships:
+            if granted_role in {"anon", "authenticated", "service_role"} or \
+                    member_role in {"anon", "authenticated", "service_role"}:
+                expected_options = _OPTIONAL_PLATFORM_MEMBERSHIP_OPTIONS.get(
+                    (member_role, granted_role))
+                if (expected_options is None or
+                        tuple((admin, inherit, set_option)) != expected_options or
+                        grantor != "supabase_admin" or grantor_superuser is not True):
+                    return False
+            continue
+        protected_memberships[granted_role].append(row)
+        if granted_role == "jous_economic_processor":
+            # 0009/0010/0017 permit only postgres as member, with the three
+            # source-constrained options. ADMIN is not constrained by those
+            # migrations; it remains part of the captured continuity snapshot.
+            # The source does not require this membership to exist.
+            if (member_role != "postgres" or inherit is not False or
+                    set_option is not False):
+                return False
+        elif granted_role in ("jous_runtime", "jous_security_reader"):
+            # Step7's published baseline requires postgres as the sole member;
+            # grantor OID 10 is the bootstrap superuser contract in that source.
+            if (member_role != "postgres" or grantor_oid != _BOOTSTRAP_GRANTOR_OID or
+                    grantor == "postgres" or grantor_superuser is not True or
+                    admin is not True or inherit is not False or set_option is not False):
+                return False
+    if any(len(rows) > 1 for rows in protected_memberships.values()):
+        return False
+    if any(len(protected_memberships[name]) != 1
+           for name in ("jous_runtime", "jous_security_reader")):
+        return False
+    return True
 
 
 def _runtime_price_grants_match(column_grants, relation_grants):
@@ -557,15 +640,16 @@ def _role_snapshot(connection):
         rolcreatedb,rolcreaterole,rolreplication,rolinherit FROM pg_catalog.pg_roles
         WHERE rolname=ANY(ARRAY['jous_runtime','jous_security_reader','jous_economic_processor',
           'anon','authenticated','service_role']) ORDER BY rolname""")).all()
-    memberships = connection.execute(text("""SELECT granted.rolname, member.rolname, grantor.rolname,
-        m.admin_option, m.inherit_option, m.set_option
+    memberships = connection.execute(text("""SELECT granted.oid::bigint, member.oid::bigint,
+        grantor.oid::bigint, granted.rolname, member.rolname, grantor.rolname,
+        grantor.rolsuper, m.admin_option, m.inherit_option, m.set_option
         FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles granted ON granted.oid=m.roleid
         JOIN pg_catalog.pg_roles member ON member.oid=m.member
         JOIN pg_catalog.pg_roles grantor ON grantor.oid=m.grantor
         WHERE granted.rolname=ANY(ARRAY['jous_runtime','jous_security_reader','jous_economic_processor',
           'anon','authenticated','service_role']) OR member.rolname=ANY(ARRAY['jous_runtime',
           'jous_security_reader','jous_economic_processor','anon','authenticated','service_role'])
-        ORDER BY 1,2,3""")).all()
+        ORDER BY 4,5,6,1,2,3""")).all()
     return {"roles": [tuple(row) for row in roles],
             "memberships": [tuple(row) for row in memberships]}
 
@@ -608,16 +692,8 @@ def capture_prestate(connection):
     if revision != START_REVISION:
         raise DevelopmentMigrationHold("DEVELOPMENT_START_REVISION_REJECTED")
     roles = _role_snapshot(connection)
-    if len(roles["roles"]) != 6 or roles["memberships"]:
+    if not _role_snapshot_security_valid(roles):
         raise DevelopmentMigrationHold("DEVELOPMENT_ROLE_STATE_REJECTED")
-    processor = next((row for row in roles["roles"] if row[0] == "jous_economic_processor"), None)
-    if processor != ("jous_economic_processor", True, False, False, False, False, False, False):
-        raise DevelopmentMigrationHold("ECONOMIC_PROCESSOR_ROLE_ATTRIBUTES_REJECTED")
-    required_roles = {row[0]: row for row in roles["roles"]}
-    if (required_roles.get("jous_runtime") != ("jous_runtime", True, False, False, False, False, False, False) or
-            required_roles.get("jous_security_reader") !=
-            ("jous_security_reader", False, False, False, False, False, False, False)):
-        raise DevelopmentMigrationHold("RUNTIME_ROLE_ATTRIBUTES_REJECTED")
     rls = _rls_policy_snapshot(connection)["rls"]
     application_rls = [row for row in rls if row[0] not in
                        ("jous_disposable_database_sentinel", "alembic_version")]
