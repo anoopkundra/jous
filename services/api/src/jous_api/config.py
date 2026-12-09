@@ -2,14 +2,22 @@
 
 import os
 import re
+import math
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import urlsplit, unquote
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
-from .database_target import TargetContractRejected, approved_target, is_loopback_host
+from .database_target import (DEVELOPMENT_TARGET_IDENTITY, DatabaseTargetIdentity,
+                              TargetContractRejected, approved_target, is_loopback_host)
 from .development_bootstrap import BootstrapRejected, resolve_bootstrap_target
+from .development_migration_authority import (
+    ControlledDevelopmentMigrationAuthority,
+    DevelopmentMigrationRejected,
+    validate_requested_target,
+)
 
 
 class ConfigurationError(ValueError):
@@ -165,6 +173,55 @@ class MigrationSettings(Settings):
     """Explicit admin-only settings type; never produced by runtime loading."""
 
     migration_purpose: Literal["standard", "development_bootstrap"] = "standard"
+
+
+@dataclass(frozen=True, repr=False)
+class ControlledDevelopmentMigrationSettings:
+    """Runner-only settings; the URL is secret and the authority is sealed."""
+    environment: str
+    database_url: SecretStr = field(repr=False)
+    database_target_contract: str = field(repr=False)
+    database_ca_file: str = field(repr=False)
+    authority: ControlledDevelopmentMigrationAuthority = field(repr=False, compare=False)
+    database_timeout_seconds: float = 5.0
+
+    def __repr__(self):
+        return "<ControlledDevelopmentMigrationSettings redacted>"
+
+
+def load_controlled_development_migration_settings(
+        authority: ControlledDevelopmentMigrationAuthority,
+        environ: Mapping[str, str] | None = None) -> ControlledDevelopmentMigrationSettings:
+    """Load settings only when the operator runner already holds the sealed capability."""
+    source = os.environ if environ is None else environ
+    try:
+        validate_requested_target(authority, authority.target_revision)
+        if source.get("JOUS_ENVIRONMENT") != "development":
+            raise DevelopmentMigrationRejected("DEVELOPMENT_MIGRATION_ENVIRONMENT_REJECTED")
+        url = source.get("JOUS_MIGRATION_DATABASE_URL")
+        contract_json = source.get("JOUS_DATABASE_TARGET_CONTRACT")
+        ca_file = source.get("JOUS_DATABASE_CA_FILE")
+        if not url or not contract_json or not ca_file:
+            raise ValueError
+        configured = DatabaseTargetIdentity.from_identity_json(contract_json)
+        if configured != DEVELOPMENT_TARGET_IDENTITY or configured != authority.target_identity:
+            raise ValueError
+        parsed = urlsplit(url)
+        if (parsed.scheme not in {"postgresql", "postgres"} or
+                not parsed.hostname or not parsed.path.strip("/") or
+                parsed.username is None or parsed.password is None or
+                parsed.query or parsed.fragment):
+            raise ValueError
+        timeout = float(source.get("JOUS_DATABASE_TIMEOUT_SECONDS", "5"))
+        if not math.isfinite(timeout) or not 0.1 <= timeout <= 30:
+            raise ValueError
+        return ControlledDevelopmentMigrationSettings(
+            environment="development", database_url=SecretStr(url),
+            database_target_contract=contract_json, database_ca_file=ca_file,
+            database_timeout_seconds=timeout,
+            authority=authority)
+    except Exception:
+        raise ConfigurationError("Controlled Development migration configuration rejected") from None
 
 
 def load_settings(environ: Mapping[str, str] | None = None) -> Settings:

@@ -9,6 +9,11 @@ from .development_bootstrap import (
     BootstrapPurpose,
     resolve_bootstrap_authority,
 )
+from .development_migration_authority import (
+    ControlledDevelopmentMigrationAuthority,
+    DevelopmentMigrationRejected,
+    validate_requested_target,
+)
 
 HOST = PRODUCTION_TARGET.host
 PROJECT = PRODUCTION_TARGET.project_ref
@@ -36,9 +41,16 @@ def validate_target(secret, contract=PRODUCTION_TARGET):
         raise TransportRejected("MIGRATION_TRANSPORT_REJECTED") from None
 
 
-def connection_arguments(settings):
+def connection_arguments(settings, *, authority=None):
     try:
-        if (settings.environment == "development" and
+        if authority is not None:
+            if (settings.environment != "development" or
+                    type(authority) is not ControlledDevelopmentMigrationAuthority):
+                raise DevelopmentMigrationRejected("CONTROLLED_DEVELOPMENT_TRANSPORT_REJECTED")
+            validate_requested_target(authority, authority.target_revision)
+            contract = authority.target_identity
+            validate_target(settings.database_url.get_secret_value(), contract)
+        elif (settings.environment == "development" and
                 getattr(settings, "migration_purpose", "standard") == "development_bootstrap"):
             authority = resolve_bootstrap_authority(
                 settings.environment, settings.database_target_contract,
@@ -46,7 +58,8 @@ def connection_arguments(settings):
             contract = authority.target
         else:
             contract = approved_target(settings.environment, settings.database_target_contract)
-        validate_target(settings.database_url.get_secret_value(), contract)
+        if authority is None:
+            validate_target(settings.database_url.get_secret_value(), contract)
     except Exception:
         raise TransportRejected("MIGRATION_TRANSPORT_REJECTED") from None
     try:

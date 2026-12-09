@@ -14,6 +14,11 @@ from jous_api.development_bootstrap import (
     authorize_migration,
     resolve_alembic_authority,
 )
+from jous_api.development_migration_authority import (
+    ControlledDevelopmentMigrationAuthority,
+    DevelopmentMigrationRejected,
+    validate_authority as validate_controlled_development_authority,
+)
 from jous_api.models import Base
 from jous_api import task_models  # explicitly register only approved additive tables
 from jous_api import usage_event_models  # V1.4B UsageEvent table metadata
@@ -129,26 +134,37 @@ def include_name(name, type_, parent_names):
     return True
 
 
-def run_migrations(connection):
+def run_migrations(connection, *, controlled_authority=None):
     if os.environ.get("JOUS_ENVIRONMENT") == "development":
         command = _alembic_command_name()
         revision = context.get_revision_argument()
-        authority = _development_command_authority(
-            os.environ.get("JOUS_ENVIRONMENT"),
-            os.environ.get("JOUS_DATABASE_TARGET_CONTRACT"),
-            os.environ.get("JOUS_MIGRATION_PURPOSE"), command, revision)
         current = _current_revision_without_creating_table(connection)
-        if command == "upgrade":
-            authorize_migration(authority, command=command, revision=revision,
-                                current_revision=current)
+        if controlled_authority is not None:
+            validate_controlled_development_authority(
+                controlled_authority, environment="development", command=command,
+                target=revision, current_revision=current)
         else:
-            authorize_checkpoint_verification(authority, command=command,
-                revision=None, current_revision=current)
+            authority = _development_command_authority(
+                os.environ.get("JOUS_ENVIRONMENT"),
+                os.environ.get("JOUS_DATABASE_TARGET_CONTRACT"),
+                os.environ.get("JOUS_MIGRATION_PURPOSE"), command, revision)
+            if command == "upgrade":
+                authorize_migration(authority, command=command, revision=revision,
+                                    current_revision=current)
+            else:
+                authorize_checkpoint_verification(authority, command=command,
+                    revision=None, current_revision=current)
+    caller_transaction = connection.get_transaction() if connection.in_transaction() else None
+    if controlled_authority is not None and caller_transaction is None:
+        raise DevelopmentMigrationRejected("CALLER_TRANSACTION_REQUIRED")
     context.configure(connection=connection, target_metadata=Base.metadata,
                       include_schemas=True, include_name=include_name,
                       version_table_schema="public", compare_type=True)
     with context.begin_transaction():
         context.run_migrations()
+    if controlled_authority is not None and (
+            not connection.in_transaction() or connection.get_transaction() is not caller_transaction):
+        raise DevelopmentMigrationRejected("CALLER_TRANSACTION_OWNERSHIP_LOST")
 
 
 def _alembic_command_name():
@@ -223,8 +239,17 @@ def main():
             context.run_migrations()
     elif context.config.attributes.get("connection") is not None:
         if os.environ.get("JOUS_ENVIRONMENT") == "development":
-            raise RuntimeError("DEVELOPMENT_CONNECTION_INJECTION_REJECTED")
-        run_migrations(context.config.attributes["connection"])
+            injected = context.config.attributes["connection"]
+            authority = context.config.attributes.get("_jous_controlled_development_authority")
+            if type(authority) is not ControlledDevelopmentMigrationAuthority:
+                raise RuntimeError("DEVELOPMENT_CONNECTION_INJECTION_REJECTED")
+            if not injected.in_transaction():
+                raise RuntimeError("DEVELOPMENT_CALLER_TRANSACTION_REQUIRED")
+            run_migrations(injected, controlled_authority=authority)
+        else:
+            if context.config.attributes.get("_jous_controlled_development_authority") is not None:
+                raise RuntimeError("CONTROLLED_DEVELOPMENT_AUTHORITY_ENVIRONMENT_MISMATCH")
+            run_migrations(context.config.attributes["connection"])
     else:
         # Migration failures must not print driver exceptions containing secrets.
         try:

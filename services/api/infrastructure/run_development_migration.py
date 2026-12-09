@@ -1,0 +1,972 @@
+"""Operator-only, single-operation managed Development migration runner.
+
+This module is not imported by the API. It never reads a dotenv file and
+accepts no revision arguments: its sealed authority fixes 0009 -> 0018.
+"""
+import asyncio
+import ast
+import os
+from pathlib import Path
+import re
+import sys
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+_SOURCE_ROOT = str(Path(__file__).resolve().parents[1] / "src")
+if _SOURCE_ROOT not in sys.path:
+    sys.path.insert(0, _SOURCE_ROOT)
+
+from jous_api.config import load_controlled_development_migration_settings
+from jous_api.development_migration_authority import (
+    START_REVISION, TARGET_REVISION, _issue_for_operator_runner,
+    validate_authority,
+)
+from jous_api import migration_transport
+
+
+_VERSION_SQL = "SELECT version_num FROM public.alembic_version ORDER BY version_num"
+_OPERATOR_ENTRY_ACTIVE = False
+_PRICE_TABLES = ("customer_commercial_price_versions", "customer_commercial_price_events")
+_CEPC_COLUMNS = ("customer_price_authority_id", "customer_price_authority_version",
+                 "customer_price_authority_digest", "customer_effective_cost_usd")
+_CONSTRAINTS = (
+    "pk_customer_commercial_price_versions", "uq_customer_commercial_price_digest",
+    "uq_customer_commercial_price_decision_binding", "fk_customer_commercial_price_organization",
+    "fk_customer_commercial_price_project", "ck_customer_commercial_price_versions",
+    "ck_customer_commercial_price_authority", "ck_customer_commercial_price_terms",
+    "ck_customer_commercial_price_rates", "ck_customer_commercial_price_fee",
+    "ck_customer_commercial_price_approval", "ck_customer_commercial_price_evidence_type",
+    "ck_customer_commercial_price_interval", "ck_customer_commercial_price_evidence",
+    "customer_commercial_price_events_pkey", "fk_customer_commercial_price_event_authority",
+    "fk_customer_commercial_price_event_replacement", "ck_customer_commercial_price_event_kind",
+    "ck_customer_commercial_price_event_shape", "ck_customer_commercial_price_event_evidence",
+    "ck_route_decisions_customer_price_binding", "fk_route_decisions_customer_price",
+)
+_INDEXES = ("uq_customer_price_single_supersession", "uq_customer_price_single_revocation",
+            "ix_customer_price_scope_lookup", "ix_customer_price_events_authority")
+_FUNCTIONS = ("guard_customer_commercial_price_immutable", "validate_customer_price_event",
+              "validate_route_decision_customer_price")
+_TRIGGERS = ("customer_commercial_price_versions_immutable",
+             "customer_commercial_price_events_immutable", "customer_commercial_price_event_guard",
+             "route_decision_customer_price_guard")
+_POLICIES = ("jous_customer_price_select", "jous_customer_price_events_select")
+_VERSION_SELECT = (
+    "authority_id", "authority_version", "authority_digest", "organization_id", "project_id",
+    "logical_model_id", "logical_model_version", "supplier_id", "route_id", "route_version",
+    "supply_authority", "authority_kind", "service_tier", "billing_basis", "currency",
+    "input_rate_per_million", "cached_input_rate_per_million", "output_rate_per_million",
+    "request_fee_applicable", "customer_request_fee_usd", "fee_basis_verified", "source_id",
+    "source_version", "evidence_type", "evidence_reference", "evidence_digest", "approval_status",
+    "approved_by", "approved_at", "effective_from", "valid_until", "created_at",
+)
+_EVENT_SELECT = (
+    "authority_id", "authority_version", "authority_digest", "event_kind", "occurred_at",
+    "replacement_authority_id", "replacement_authority_version", "replacement_authority_digest",
+    "effective_boundary", "dispatch_honor_until", "evidence_reference", "evidence_digest",
+)
+_ECONOMIC_PROCESSOR_SELECT = frozenset((
+    "usage_event_id", "organization_id", "project_id", "actor_user_id", "task_id",
+    "dispatch_claim_id", "execution_id", "supplier_id", "input_tokens", "output_tokens",
+    "route_decision_id", "usage_status", "evidence_sha256", "observed_at",
+    "cached_input_tokens",
+))
+
+
+def _normalize_catalog_sql(value):
+    """Normalize harmless identifier quoting and whitespace, preserving literals."""
+    if value is None:
+        return None
+    source, output, in_literal, pending_space = str(value), [], False, False
+    index = 0
+    while index < len(source):
+        char = source[index]
+        if char == "'":
+            if pending_space and output and output[-1] != " ":
+                output.append(" ")
+            pending_space = False
+            output.append(char)
+            if in_literal and index + 1 < len(source) and source[index + 1] == "'":
+                output.append("'")
+                index += 1
+            else:
+                in_literal = not in_literal
+        elif not in_literal and char == '"':
+            pass
+        elif not in_literal and char.isspace():
+            pending_space = True
+        else:
+            if pending_space and output and output[-1] != " ":
+                output.append(" ")
+            pending_space = False
+            output.append(char if in_literal else char.casefold())
+        index += 1
+    normalized = "".join(output).strip()
+    normalized = re.sub(r"^check\s*\(", "check(", normalized, flags=re.I)
+    normalized = re.sub(r"(?<![\w'])public\.", "", normalized)
+    normalized = re.sub(r"operator\(pg_catalog\.~\)", "~", normalized)
+    normalized = re.sub(r"::(?:character varying|text)\b", "", normalized)
+    # Canonicalize the formatter's CAST(expr AS type) and expr::type spellings.
+    normalized = _canonicalize_casts(normalized)
+    if normalized.startswith("check(") and normalized.endswith(")"):
+        inner = normalized[6:-1]
+        while inner.startswith("(") and inner.endswith(")") and _outer_pair_wraps_all(inner):
+            inner = inner[1:-1]
+        inner = _strip_atomic_parentheses(inner)
+        normalized = "check(" + inner + ")"
+    # Constraint deparsing may reorder referential actions without changing meaning.
+    actions = re.findall(r"on (delete|update) (restrict|cascade|set null|set default|no action)", normalized)
+    if len(actions) == 2 and {action[0] for action in actions} == {"delete", "update"}:
+        for event, behavior in actions:
+            normalized = re.sub(rf"on {event} {re.escape(behavior)}", "", normalized)
+        normalized += " on delete " + next(value for event, value in actions if event == "delete")
+        normalized += " on update " + next(value for event, value in actions if event == "update")
+    return "".join(normalized.split())
+
+
+def _strip_atomic_parentheses(value):
+    """Ignore deparser-added grouping around atomic comparison terms only."""
+    while True:
+        depth, quoted, pairs, stack = 0, False, [], []
+        index = 0
+        while index < len(value):
+            char = value[index]
+            if char == "'":
+                if quoted and index + 1 < len(value) and value[index + 1] == "'":
+                    index += 1
+                else:
+                    quoted = not quoted
+            elif not quoted and char == "(":
+                stack.append(index)
+                depth += 1
+            elif not quoted and char == ")" and stack:
+                opening = stack.pop()
+                depth -= 1
+                pairs.append((opening, index, depth))
+            index += 1
+        changed = False
+        for opening, closing, _parent_depth in sorted(pairs, key=lambda pair: pair[0], reverse=True):
+            inner = value[opening + 1:closing]
+            local_depth, in_string, has_compare, has_boolean = 0, False, False, False
+            index = 0
+            while index < len(inner):
+                char = inner[index]
+                if char == "'":
+                    if in_string and index + 1 < len(inner) and inner[index + 1] == "'":
+                        index += 1
+                    else:
+                        in_string = not in_string
+                elif not in_string and char == "(":
+                    local_depth += 1
+                elif not in_string and char == ")":
+                    local_depth -= 1
+                elif not in_string and local_depth == 0:
+                    if char in "=<>!":
+                        has_compare = True
+                    if inner[index:index + 3] in {"and", "AND", "or", "OR"}:
+                        has_boolean = True
+                index += 1
+            if has_compare and not has_boolean:
+                value = value[:opening] + inner + value[closing + 1:]
+                changed = True
+                break
+        if not changed:
+            return value
+
+
+def _outer_pair_wraps_all(value):
+    depth, quoted = 0, False
+    for index, char in enumerate(value):
+        if char == "'":
+            if quoted and index + 1 < len(value) and value[index + 1] == "'":
+                continue
+            quoted = not quoted
+        elif not quoted and char == "(":
+            depth += 1
+        elif not quoted and char == ")":
+            depth -= 1
+            if depth == 0 and index != len(value) - 1:
+                return False
+    return depth == 0
+
+
+def _canonicalize_casts(value):
+    """Rewrite SQL CAST(expr AS type) into PostgreSQL's equivalent :: form."""
+    cursor = 0
+    while True:
+        match = re.search(r"\bcast\(", value[cursor:], re.I)
+        if not match:
+            return value
+        start = cursor + match.start()
+        open_pos = cursor + match.end() - 1
+        depth, quoted, close = 1, False, None
+        index = open_pos + 1
+        while index < len(value):
+            char = value[index]
+            if char == "'":
+                if quoted and index + 1 < len(value) and value[index + 1] == "'":
+                    index += 1
+                else:
+                    quoted = not quoted
+            elif not quoted and char == "(":
+                depth += 1
+            elif not quoted and char == ")":
+                depth -= 1
+                if depth == 0:
+                    close = index
+                    break
+            index += 1
+        if close is None:
+            return value
+        body = value[open_pos + 1:close]
+        depth, quoted, as_pos = 0, False, None
+        for pos in range(len(body)):
+            char = body[pos]
+            if char == "'":
+                quoted = not quoted
+            elif not quoted and char == "(":
+                depth += 1
+            elif not quoted and char == ")":
+                depth -= 1
+            elif not quoted and depth == 0 and body[pos:pos + 4].casefold() == " as ":
+                as_pos = pos
+                break
+        if as_pos is None:
+            cursor = close + 1
+            continue
+        expression, target_type = body[:as_pos].strip(), body[as_pos + 4:].strip()
+        value = value[:start] + "(" + expression + ")::" + target_type + value[close + 1:]
+        cursor = start + len(expression) + len(target_type) + 4
+
+
+def _definition_map_matches(actual, expected):
+    """Exact name-to-definition comparison used by catalog gates and fixture tests."""
+    return ({name: _normalize_catalog_sql(definition) for name, definition in actual.items()} ==
+            {name: _normalize_catalog_sql(definition) for name, definition in expected.items()})
+
+
+def _economic_acl_matches(select_columns, relation_privileges=(), other_column_privileges=()):
+    return (set(select_columns) == _ECONOMIC_PROCESSOR_SELECT and
+            not relation_privileges and not other_column_privileges)
+
+
+def _role_state_matches(actual, expected):
+    return actual == expected and len(actual.get("roles", ())) == 6 and not actual.get("memberships")
+
+
+def _runtime_price_grants_match(column_grants, relation_grants):
+    expected = {(table, column, "SELECT") for table, columns in (
+        ("customer_commercial_price_versions", _VERSION_SELECT),
+        ("customer_commercial_price_events", _EVENT_SELECT)) for column in columns}
+    return set(column_grants) == expected and not relation_grants
+
+
+def _security_reader_price_access_denied(relation_access, column_access):
+    return not relation_access and not column_access
+
+
+def _migration_statements():
+    """Read the committed migration's literal SQL without importing/executing it."""
+    migration = Path(__file__).resolve().parents[1] / "migrations" / "versions" / \
+        "0018_customer_commercial_price_authority.py"
+    module = ast.parse(migration.read_text(encoding="utf-8"), filename=str(migration))
+    for node in module.body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "UPGRADE_SQL"
+                for target in node.targets):
+            return ast.literal_eval(node.value)
+    raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_UNAVAILABLE")
+
+
+def _table_items(statement):
+    """Split a CREATE TABLE body at top-level commas, respecting nested SQL."""
+    start = statement.find("(")
+    depth, quoted, items, item_start = 0, False, [], start + 1
+    for index in range(start + 1, len(statement)):
+        char = statement[index]
+        if char == "'":
+            if quoted and index + 1 < len(statement) and statement[index + 1] == "'":
+                continue
+            quoted = not quoted
+        elif not quoted and char == "(":
+            depth += 1
+        elif not quoted and char == ")":
+            if depth == 0:
+                items.append(statement[item_start:index].strip())
+                break
+            depth -= 1
+        elif not quoted and char == "," and depth == 0:
+            items.append(statement[item_start:index].strip())
+            item_start = index + 1
+    return items
+
+
+def _published_contract():
+    """Build exact object definitions from the immutable 0018 UPGRADE_SQL."""
+    statements = _migration_statements()
+    columns, constraints, constraint_tables, indexes, constraint_indexes, policies, functions, triggers = {}, {}, {}, {}, {}, {}, {}, {}
+    for statement in statements:
+        create_table = re.match(r"CREATE TABLE public\.(\w+)\s*\(", statement, re.I)
+        if create_table:
+            table = create_table.group(1)
+            columns[table] = {}
+            for item in _table_items(statement):
+                named = re.match(r"CONSTRAINT\s+(\w+)\s+(.+)", item, re.I | re.S)
+                if named:
+                    constraints[named.group(1)] = named.group(2)
+                    constraint_tables[named.group(1)] = table
+                    unique_or_pk = re.match(r"(?:PRIMARY KEY|UNIQUE)\s*\(([^)]*)\)", named.group(2), re.I)
+                    if unique_or_pk:
+                        constraint_indexes[named.group(1)] = (
+                            table, tuple(col.strip() for col in unique_or_pk.group(1).split(",")), True, None)
+                    continue
+                col = re.match(r"(\w+)\s+((?:varchar|numeric)\s*\([^)]*\)|[\w]+(?:\s+with\s+time\s+zone)?)(?:\s+(NOT NULL|NULL|PRIMARY KEY))?(?:\s+DEFAULT\s+(.+))?$", item, re.I)
+                if col:
+                    name, sql_type, nullability, default = col.groups()
+                    sql_type = re.sub(r"^varchar", "character varying", sql_type, flags=re.I)
+                    sql_type = re.sub(r"^timestamptz$", "timestamp with time zone", sql_type, flags=re.I)
+                    columns[table][name] = (" ".join(sql_type.split()).casefold(),
+                        (nullability or "").casefold() in {"not null", "primary key"}, default)
+                    if (nullability or "").casefold() == "primary key":
+                        constraints[f"{table}_pkey"] = f"PRIMARY KEY ({name})"
+                        constraint_tables[f"{table}_pkey"] = table
+                        constraint_indexes[f"{table}_pkey"] = (table, (name,), True, None)
+        added_column = re.match(r"ALTER TABLE public\.route_decisions ADD COLUMN (\w+) ([\w]+(?:\([^)]*\))?) (NULL|NOT NULL)(?: DEFAULT (.+))?$", statement, re.I)
+        if added_column:
+            name, sql_type, nullability, default = added_column.groups()
+            columns.setdefault("route_decisions", {})[name] = (
+                " ".join(sql_type.split()).casefold(), nullability.casefold() == "not null", default)
+        for match in re.finditer(r"ALTER TABLE public\.route_decisions ADD CONSTRAINT\s+(\w+)\s+(.+?)(?=\s*$)", statement, re.I | re.S):
+            constraints[match.group(1)] = match.group(2).strip()
+            constraint_tables[match.group(1)] = "route_decisions"
+        index = re.match(r"CREATE\s+(UNIQUE\s+)?INDEX\s+(\w+)\s+ON\s+public\.(\w+)\s*\(([^)]*)\)(?:\s+WHERE\s+(.+))?$", statement, re.I | re.S)
+        if index:
+            unique, name, table, cols, predicate = index.groups()
+            indexes[name] = (table, tuple(c.strip() for c in cols.split(",")),
+                             bool(unique), _normalize_catalog_sql(predicate))
+        policy = re.match(r"CREATE POLICY\s+(\w+)\s+ON\s+public\.(\w+)\s+AS\s+(\w+)\s+FOR\s+(\w+)\s+TO\s+(\w+)\s+USING\s*\((.*)\)\s*$", statement, re.I | re.S)
+        if policy:
+            name, table, permissive, command_name, role, qual = policy.groups()
+            policies[name] = (table, permissive.casefold(), command_name.upper(),
+                              (role,), _normalize_catalog_sql(qual), None)
+        function = re.match(r"CREATE FUNCTION public\.(\w+)\s*\(\s*\)\s+RETURNS\s+(\w+).*?AS\s+\$function\$(.*?)\$function\$\s*$", statement, re.I | re.S)
+        if function:
+            name, returns, body = function.groups()
+            functions[name] = (returns.casefold(), " ".join(body.split()))
+        trigger = re.match(r"CREATE TRIGGER\s+(\w+)\s+(.+)$", statement, re.I | re.S)
+        if trigger:
+            triggers[trigger.group(1)] = _normalize_catalog_sql(trigger.group(2))
+    if not all((columns, constraints, constraint_tables, indexes, constraint_indexes, policies, functions, triggers)):
+        raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
+    all_indexes = {**constraint_indexes, **indexes}
+    return {"columns": columns, "constraints": constraints, "constraint_tables": constraint_tables,
+            "indexes": all_indexes, "custom_indexes": indexes,
+            "policies": policies, "functions": functions, "triggers": triggers}
+
+
+def _catalog_contract(connection):
+    """Read canonical PostgreSQL definitions for every critical 0018 object."""
+    contract = _published_contract()
+    relevant_tables = list(contract["columns"])
+    columns = connection.execute(text("""SELECT c.relname, a.attname,
+        pg_catalog.format_type(a.atttypid,a.atttypmod), a.attnotnull,
+        pg_catalog.pg_get_expr(ad.adbin,ad.adrelid)
+        FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid=c.oid AND ad.adnum=a.attnum
+        WHERE n.nspname='public' AND c.relname=ANY(CAST(:tables AS text[]))
+          AND a.attnum>0 AND NOT a.attisdropped
+          AND (c.relname<>'route_decisions' OR a.attname=ANY(CAST(:route_columns AS text[])))
+        ORDER BY c.relname,a.attnum"""),
+        {"tables": relevant_tables, "route_columns": list(contract["columns"]["route_decisions"])}).all()
+    constraints = connection.execute(text("""SELECT n.nspname, pc.conname, c.relname,
+        pc.contype, pg_catalog.pg_get_constraintdef(pc.oid,true), pc.convalidated
+        FROM pg_catalog.pg_constraint pc JOIN pg_catalog.pg_class c ON c.oid=pc.conrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND pc.conname=ANY(CAST(:names AS text[])) ORDER BY pc.conname"""),
+        {"names": list(contract["constraints"])}).all()
+    indexes = connection.execute(text("""SELECT ic.relname, tc.relname, i.indisunique,
+        ARRAY(SELECT a.attname FROM unnest(i.indkey) WITH ORDINALITY k(attnum,ord)
+          JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum
+          WHERE k.ord<=i.indnkeyatts ORDER BY k.ord),
+        pg_catalog.pg_get_expr(i.indpred,i.indrelid), i.indisvalid, i.indisready
+        FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class ic ON ic.oid=i.indexrelid
+        JOIN pg_catalog.pg_class tc ON tc.oid=i.indrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=tc.relnamespace
+        WHERE n.nspname='public' AND ic.relname=ANY(CAST(:names AS text[])) ORDER BY ic.relname"""),
+        {"names": list(contract["indexes"])}).all()
+    policies = connection.execute(text("""SELECT policyname,tablename,permissive,cmd,roles,
+        qual,with_check FROM pg_catalog.pg_policies WHERE schemaname='public'
+          AND policyname=ANY(CAST(:names AS text[])) ORDER BY policyname"""),
+        {"names": list(contract["policies"])}).all()
+    functions = connection.execute(text("""SELECT p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid),
+        pg_catalog.pg_get_function_result(p.oid), l.lanname, p.prosecdef,
+        pg_catalog.pg_get_userbyid(p.proowner), p.proconfig, p.prosrc,
+        NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl,
+          pg_catalog.acldefault('f',p.proowner))) x WHERE x.grantee<>p.proowner)
+        FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+        JOIN pg_catalog.pg_language l ON l.oid=p.prolang
+        WHERE n.nspname='public' AND p.proname=ANY(CAST(:names AS text[])) ORDER BY p.proname"""),
+        {"names": list(contract["functions"])}).all()
+    rls = connection.execute(text("""SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relkind='r' AND c.relname=ANY(CAST(:tables AS text[]))
+        ORDER BY c.relname"""), {"tables": ["customer_commercial_price_versions",
+                                                 "customer_commercial_price_events"]}).all()
+    triggers = connection.execute(text("""SELECT t.tgname,c.relname,
+        pg_catalog.pg_get_triggerdef(t.oid,true), t.tgenabled, p.proname
+        FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
+        WHERE n.nspname='public' AND NOT t.tgisinternal
+          AND t.tgname=ANY(CAST(:names AS text[])) ORDER BY t.tgname"""),
+        {"names": list(contract["triggers"])}).all()
+    return {"source": contract, "columns": [tuple(row) for row in columns],
+            "constraints": [tuple(row) for row in constraints],
+            "indexes": [tuple(row) for row in indexes], "policies": [tuple(row) for row in policies],
+            "functions": [tuple(row) for row in functions], "triggers": [tuple(row) for row in triggers],
+            "rls": [tuple(row) for row in rls]}
+
+
+def _verify_exact_catalog_contract(connection):
+    """Compare live catalog structures, not object names, with published 0018 SQL."""
+    actual = _catalog_contract(connection)
+    source = actual["source"]
+    if actual["rls"] != [("customer_commercial_price_events", True, True),
+                          ("customer_commercial_price_versions", True, True)]:
+        raise DevelopmentMigrationHold("0018_RLS_FORCE_CONTRACT_REJECTED")
+    expected_columns = {
+        (table, name): (sql_type, not_null, _normalize_catalog_sql(default))
+        for table, table_columns in source["columns"].items()
+        for name, (sql_type, not_null, default) in table_columns.items()
+    }
+    actual_columns = {(row[0], row[1]): (" ".join(row[2].split()).casefold(), bool(row[3]),
+                                             _normalize_catalog_sql(row[4]))
+                      for row in actual["columns"]}
+    # PostgreSQL's format_type uses character varying and timestamp with time zone.
+    if expected_columns != actual_columns:
+        raise DevelopmentMigrationHold("0018_COLUMN_DEFINITION_REJECTED")
+    if (set(row[1] for row in actual["constraints"]) != set(source["constraints"]) or
+            any(row[0] != "public" for row in actual["constraints"])):
+        raise DevelopmentMigrationHold("0018_CONSTRAINT_IDENTITY_REJECTED")
+    expected_constraint_types = (("PRIMARY KEY", "p"), ("UNIQUE", "u"),
+                                 ("FOREIGN KEY", "f"), ("CHECK", "c"))
+    if any(row[2] != source["constraint_tables"][row[1]] or not row[5] or
+           row[3] != next((code for prefix, code in expected_constraint_types
+                           if source["constraints"][row[1]].strip().upper().startswith(prefix)), None)
+           for row in actual["constraints"]):
+        raise DevelopmentMigrationHold("0018_CONSTRAINT_IDENTITY_REJECTED")
+    if not _definition_map_matches(
+            {row[1]: row[4] for row in actual["constraints"]}, source["constraints"]):
+        raise DevelopmentMigrationHold("0018_CONSTRAINT_DEFINITION_REJECTED")
+    if set(row[0] for row in actual["indexes"]) != set(source["indexes"]):
+        raise DevelopmentMigrationHold("0018_INDEX_IDENTITY_REJECTED")
+    for row in actual["indexes"]:
+        expected = source["indexes"][row[0]]
+        if (row[1], tuple(row[3]), bool(row[2]), _normalize_catalog_sql(row[4]), bool(row[5]), bool(row[6])) != (
+                expected[0], expected[1], expected[2], expected[3], True, True):
+            raise DevelopmentMigrationHold("0018_INDEX_DEFINITION_REJECTED")
+    if set(row[0] for row in actual["policies"]) != set(source["policies"]):
+        raise DevelopmentMigrationHold("0018_POLICY_IDENTITY_REJECTED")
+    for row in actual["policies"]:
+        expected = source["policies"][row[0]]
+        found = (row[1], row[2].casefold(), row[3].upper(), tuple(row[4]),
+                 _normalize_catalog_sql(row[5]), _normalize_catalog_sql(row[6]))
+        if found != expected:
+            raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+    if set(row[0] for row in actual["functions"]) != set(source["functions"]):
+        raise DevelopmentMigrationHold("0018_FUNCTION_IDENTITY_REJECTED")
+    for row in actual["functions"]:
+        expected_return, expected_body = source["functions"][row[0]]
+        if (row[1] != "" or row[2].casefold() != expected_return or row[3] != "plpgsql" or
+                row[4] or row[5] != "postgres" or row[6] != ["search_path=pg_catalog"] or
+                " ".join(row[7].split()) != expected_body or not row[8]):
+            raise DevelopmentMigrationHold("0018_FUNCTION_DEFINITION_REJECTED")
+    if set(row[0] for row in actual["triggers"]) != set(source["triggers"]):
+        raise DevelopmentMigrationHold("0018_TRIGGER_IDENTITY_REJECTED")
+    for row in actual["triggers"]:
+        expected_definition = source["triggers"][row[0]]
+        expected_table = re.search(r"\bon\s+(\w+)", expected_definition, re.I)
+        expected_table = expected_table.group(1) if expected_table else re.search(
+            r"on(\w+)", expected_definition, re.I).group(1)
+        expected_function = re.search(r"execute function\s+(\w+)", expected_definition, re.I)
+        expected_function = expected_function.group(1) if expected_function else re.search(
+            r"executefunction(\w+)", expected_definition, re.I).group(1)
+        if (row[1] != expected_table or row[4] != expected_function or
+                _normalize_catalog_sql(row[2]) != expected_definition or row[3] != "O"):
+            raise DevelopmentMigrationHold("0018_TRIGGER_DEFINITION_REJECTED")
+
+
+class DevelopmentMigrationHold(RuntimeError):
+    """Safe hold; deliberately contains no database URL or row contents."""
+
+
+def _scalar(connection, sql, params=None):
+    return connection.execute(text(sql), params or {}).scalar_one()
+
+
+def read_revision(connection):
+    present = _scalar(connection,
+        "SELECT pg_catalog.to_regclass('public.alembic_version') IS NOT NULL")
+    if not present:
+        return None
+    revisions = list(connection.execute(text(_VERSION_SQL)).scalars())
+    if len(revisions) != 1:
+        raise DevelopmentMigrationHold("ALEMBIC_VERSION_STATE_REJECTED")
+    return revisions[0]
+
+
+def _data_snapshot(connection, expected_columns=None):
+    """Return row counts and server-side hashes, never row values, for existing public tables."""
+    tables = connection.execute(text("""
+        SELECT c.relname FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relkind='r'
+          AND c.relname NOT IN ('alembic_version') ORDER BY c.relname
+    """)).scalars().all()
+    result = {}
+    preparer = connection.dialect.identifier_preparer
+    for table in tables:
+        name = preparer.quote(table)
+        columns = connection.execute(text("""SELECT column_name FROM information_schema.columns
+            WHERE table_schema='public' AND table_name=:table ORDER BY ordinal_position"""),
+            {"table": table}).scalars().all()
+        projected = list((expected_columns or {}).get(table, columns))
+        if not set(projected).issubset(columns):
+            raise DevelopmentMigrationHold("PREEXISTING_COLUMN_REMOVED")
+        # Hash only the pre-migration columns. Additive nullable migration columns
+        # therefore do not look like data mutation in the preservation check.
+        pairs = []
+        for column in projected:
+            literal = "'" + column.replace("'", "''") + "'"
+            pairs.extend((literal, f"to_jsonb(t.{preparer.quote(column)})"))
+        row_json = "pg_catalog.jsonb_build_object(" + ",".join(pairs) + ")"
+        row = connection.execute(text(
+            f"SELECT count(*), pg_catalog.md5(COALESCE(pg_catalog.string_agg("
+            f"pg_catalog.md5(({row_json})::text), '' ORDER BY pg_catalog.md5(({row_json})::text)), '')) "
+            f"FROM public.{name} AS t"
+        )).one()
+        result[table] = {"columns": columns, "count": row[0], "digest": row[1]}
+    return result
+
+
+def _role_snapshot(connection):
+    roles = connection.execute(text("""SELECT rolname,rolcanlogin,rolsuper,rolbypassrls,
+        rolcreatedb,rolcreaterole,rolreplication,rolinherit FROM pg_catalog.pg_roles
+        WHERE rolname=ANY(ARRAY['jous_runtime','jous_security_reader','jous_economic_processor',
+          'anon','authenticated','service_role']) ORDER BY rolname""")).all()
+    memberships = connection.execute(text("""SELECT granted.rolname, member.rolname, grantor.rolname,
+        m.admin_option, m.inherit_option, m.set_option
+        FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles granted ON granted.oid=m.roleid
+        JOIN pg_catalog.pg_roles member ON member.oid=m.member
+        JOIN pg_catalog.pg_roles grantor ON grantor.oid=m.grantor
+        WHERE granted.rolname=ANY(ARRAY['jous_runtime','jous_security_reader','jous_economic_processor',
+          'anon','authenticated','service_role']) OR member.rolname=ANY(ARRAY['jous_runtime',
+          'jous_security_reader','jous_economic_processor','anon','authenticated','service_role'])
+        ORDER BY 1,2,3""")).all()
+    return {"roles": [tuple(row) for row in roles],
+            "memberships": [tuple(row) for row in memberships]}
+
+
+def _security_snapshot(connection, tables=None):
+    table_filter = "" if tables is None else " AND table_name=ANY(CAST(:tables AS text[]))"
+    params = {} if tables is None else {"tables": list(tables)}
+    relations = connection.execute(text(
+        "SELECT grantee,table_schema,table_name,privilege_type,is_grantable "
+        "FROM information_schema.role_table_grants WHERE table_schema='public' "
+        "AND grantee=ANY(ARRAY['jous_runtime','jous_security_reader','jous_economic_processor'])" +
+        table_filter + " ORDER BY 1,2,3,4,5"), params).all()
+    columns = connection.execute(text(
+        "SELECT grantee,table_schema,table_name,column_name,privilege_type,is_grantable "
+        "FROM information_schema.column_privileges WHERE table_schema='public' "
+        "AND grantee=ANY(ARRAY['jous_runtime','jous_security_reader','jous_economic_processor'])" +
+        table_filter + " ORDER BY 1,2,3,4,5,6"), params).all()
+    return {"relations": [tuple(row) for row in relations],
+            "columns": [tuple(row) for row in columns]}
+
+
+def _rls_policy_snapshot(connection):
+    rls = connection.execute(text("""SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relkind='r' ORDER BY c.relname""")).all()
+    policies = connection.execute(text("""SELECT tablename,policyname,permissive,roles,cmd,
+        qual,with_check FROM pg_catalog.pg_policies WHERE schemaname='public'
+        ORDER BY tablename,policyname""")).all()
+    return {"rls": [tuple(row) for row in rls],
+            "policies": [tuple(row) for row in policies]}
+
+
+def capture_prestate(connection):
+    identity = connection.execute(text(
+        "SELECT current_database(), current_user, pg_catalog.current_setting('server_encoding')"
+    )).one()
+    if identity[0] != "postgres" or identity[1] != "postgres" or identity[2] != "UTF8":
+        raise DevelopmentMigrationHold("DEVELOPMENT_DATABASE_IDENTITY_REJECTED")
+    revision = read_revision(connection)
+    if revision != START_REVISION:
+        raise DevelopmentMigrationHold("DEVELOPMENT_START_REVISION_REJECTED")
+    roles = _role_snapshot(connection)
+    if len(roles["roles"]) != 6 or roles["memberships"]:
+        raise DevelopmentMigrationHold("DEVELOPMENT_ROLE_STATE_REJECTED")
+    processor = next((row for row in roles["roles"] if row[0] == "jous_economic_processor"), None)
+    if processor != ("jous_economic_processor", True, False, False, False, False, False, False):
+        raise DevelopmentMigrationHold("ECONOMIC_PROCESSOR_ROLE_ATTRIBUTES_REJECTED")
+    required_roles = {row[0]: row for row in roles["roles"]}
+    if (required_roles.get("jous_runtime") != ("jous_runtime", True, False, False, False, False, False, False) or
+            required_roles.get("jous_security_reader") !=
+            ("jous_security_reader", False, False, False, False, False, False, False)):
+        raise DevelopmentMigrationHold("RUNTIME_ROLE_ATTRIBUTES_REJECTED")
+    rls = _rls_policy_snapshot(connection)["rls"]
+    application_rls = [row for row in rls if row[0] not in
+                       ("jous_disposable_database_sentinel", "alembic_version")]
+    if not application_rls or any(not row[1] or not row[2] for row in application_rls):
+        raise DevelopmentMigrationHold("DEVELOPMENT_RLS_PRESTATE_REJECTED")
+    return {"revision": revision, "data": _data_snapshot(connection),
+            "roles": roles,
+            "security": _security_snapshot(connection),
+            "rls_policies": _rls_policy_snapshot(connection)}
+
+
+def _require(connection, sql, params=None, code="MIGRATION_CERTIFICATION_REJECTED"):
+    if _scalar(connection, sql, params) is not True:
+        raise DevelopmentMigrationHold(code)
+
+
+def certify_release(connection, *, baseline, independent=False):
+    """Fail-closed 0018 commit/post-commit gate; returns only a small evidence map."""
+    versions = list(connection.execute(text(_VERSION_SQL)).scalars())
+    if versions != [TARGET_REVISION]:
+        raise DevelopmentMigrationHold("POST_MIGRATION_REVISION_REJECTED")
+    _require(connection, """SELECT current_database()='postgres' AND current_user='postgres'
+        AND pg_catalog.current_setting('server_encoding')='UTF8'""", code="DEVELOPMENT_TARGET_IDENTITY_REJECTED")
+    _require(connection, """SELECT pg_catalog.pg_get_userbyid(c.relowner)='postgres'
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relname='route_decisions'""",
+        code="ROUTE_DECISIONS_OWNER_REJECTED")
+    _require(connection, """SELECT count(*)=2 FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relkind='r' AND c.relname=ANY(CAST(:names AS text[]))
+          AND pg_catalog.pg_get_userbyid(c.relowner)='postgres'""",
+        {"names": list(_PRICE_TABLES)})
+    _require(connection, """SELECT count(*)=4 FROM pg_catalog.pg_attribute a
+        JOIN pg_catalog.pg_class c ON c.oid=a.attrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relname='route_decisions' AND a.attnum>0
+          AND NOT a.attisdropped AND a.attname=ANY(CAST(:names AS text[]))""", {"names": list(_CEPC_COLUMNS)})
+    _require(connection, """SELECT
+        (SELECT count(*)=32 FROM information_schema.columns WHERE table_schema='public'
+          AND table_name='customer_commercial_price_versions') AND
+        (SELECT count(*)=13 FROM information_schema.columns WHERE table_schema='public'
+          AND table_name='customer_commercial_price_events') AND
+        (SELECT count(*)=4 FROM information_schema.columns WHERE table_schema='public'
+          AND table_name='route_decisions' AND column_name=ANY(CAST(:cepc AS text[]))
+          AND is_nullable='YES' AND column_default IS NULL
+          AND ((column_name IN ('customer_price_authority_id','customer_price_authority_digest')
+                AND data_type IN ('uuid','bytea')) OR
+               (column_name='customer_price_authority_version' AND data_type='integer') OR
+               (column_name='customer_effective_cost_usd' AND data_type='numeric')))""",
+        {"cepc": list(_CEPC_COLUMNS)}, code="0018_COLUMN_CONTRACT_REJECTED")
+    for names, rel in ((_CONSTRAINTS, None), (_INDEXES, None), (_FUNCTIONS, None),
+                       (_TRIGGERS, None), (_POLICIES, None)):
+        # The relation catalog is authoritative for the requested object class.
+        if names is _CONSTRAINTS:
+            sql = "SELECT count(*)=cardinality(CAST(:names AS text[])) FROM pg_catalog.pg_constraint WHERE conname=ANY(CAST(:names AS text[]))"
+        elif names is _INDEXES:
+            sql = "SELECT count(*)=cardinality(CAST(:names AS text[])) FROM pg_catalog.pg_class WHERE relkind='i' AND relname=ANY(CAST(:names AS text[]))"
+        elif names is _FUNCTIONS:
+            sql = "SELECT count(*)=cardinality(CAST(:names AS text[])) FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.proname=ANY(CAST(:names AS text[]))"
+        elif names is _TRIGGERS:
+            sql = "SELECT count(*)=cardinality(CAST(:names AS text[])) FROM pg_catalog.pg_trigger WHERE NOT tgisinternal AND tgname=ANY(CAST(:names AS text[]))"
+        else:
+            sql = "SELECT count(*)=cardinality(CAST(:names AS text[])) FROM pg_catalog.pg_policy WHERE polname=ANY(CAST(:names AS text[]))"
+        _require(connection, sql, {"names": list(names)})
+    _verify_exact_catalog_contract(connection)
+    _require(connection, """SELECT count(*)=20 FROM pg_catalog.pg_constraint pc
+        JOIN pg_catalog.pg_class c ON c.oid=pc.conrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relname=ANY(CAST(:tables AS text[]))""",
+        {"tables": list(_PRICE_TABLES)}, code="0018_EXTRA_TABLE_CONSTRAINT_REJECTED")
+    _require(connection, """SELECT count(*)=8 FROM pg_catalog.pg_index i
+        JOIN pg_catalog.pg_class t ON t.oid=i.indrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+        WHERE n.nspname='public' AND t.relname=ANY(CAST(:tables AS text[]))""",
+        {"tables": list(_PRICE_TABLES)}, code="0018_EXTRA_TABLE_INDEX_REJECTED")
+    _require(connection, """SELECT count(*)=3 FROM pg_catalog.pg_trigger t
+        JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relname=ANY(CAST(:tables AS text[]))
+          AND NOT t.tgisinternal""",
+        {"tables": list(_PRICE_TABLES)}, code="0018_EXTRA_TABLE_TRIGGER_REJECTED")
+    _require(connection, """SELECT count(*)=4 AND pg_catalog.bool_and(i.indisvalid AND i.indisready)
+        AND pg_catalog.bool_and((c.relname IN ('uq_customer_price_single_supersession',
+             'uq_customer_price_single_revocation')) = i.indisunique)
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_index i ON i.indexrelid=c.oid
+        WHERE c.relkind='i' AND c.relname=ANY(CAST(:names AS text[]))""",
+        {"names": list(_INDEXES)}, code="PRICE_INDEX_CONTRACT_REJECTED")
+    _require(connection, """SELECT count(*)=2 FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relname=ANY(CAST(:names AS text[])) AND c.relrowsecurity AND c.relforcerowsecurity""",
+        {"names": list(_PRICE_TABLES)})
+    for table in _PRICE_TABLES:
+        if _scalar(connection, f"SELECT count(*)=0 FROM public.{table}") is not True:
+            raise DevelopmentMigrationHold("NEW_PRICE_TABLES_NOT_EMPTY")
+    _require(connection, """SELECT NOT pg_catalog.has_table_privilege('jous_runtime',
+        'public.customer_commercial_price_events','SELECT')
+        AND NOT pg_catalog.has_table_privilege('jous_runtime',
+        'public.customer_commercial_price_versions','SELECT')
+        AND NOT pg_catalog.has_table_privilege('jous_runtime',
+        'public.customer_commercial_price_events','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        AND NOT pg_catalog.has_table_privilege('jous_runtime',
+        'public.customer_commercial_price_versions','INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        AND NOT pg_catalog.has_column_privilege('jous_runtime',
+        'public.customer_commercial_price_events','event_id','SELECT')
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+          CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(c.relacl,
+            pg_catalog.acldefault('r',c.relowner))) acl
+          WHERE c.relname=ANY(ARRAY['customer_commercial_price_versions',
+            'customer_commercial_price_events']) AND acl.grantee=0)
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
+          CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(a.attacl,CAST('{}' AS pg_catalog.aclitem[]))) acl
+          WHERE c.relname=ANY(ARRAY['customer_commercial_price_versions',
+            'customer_commercial_price_events']) AND a.attnum>0 AND NOT a.attisdropped
+            AND acl.grantee=0)""")
+    security_reader_relation_access = _scalar(connection, """SELECT
+        pg_catalog.has_table_privilege('jous_security_reader',
+          'public.customer_commercial_price_versions','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR
+        pg_catalog.has_table_privilege('jous_security_reader',
+          'public.customer_commercial_price_events','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')""")
+    security_reader_column_access = _scalar(connection, """SELECT
+        pg_catalog.has_any_column_privilege('jous_security_reader',
+          'public.customer_commercial_price_versions','SELECT,INSERT,UPDATE,REFERENCES') OR
+        pg_catalog.has_any_column_privilege('jous_security_reader',
+          'public.customer_commercial_price_events','SELECT,INSERT,UPDATE,REFERENCES')""")
+    if not _security_reader_price_access_denied(
+            security_reader_relation_access, security_reader_column_access):
+        raise DevelopmentMigrationHold("SECURITY_READER_PRICE_ACCESS_REJECTED")
+    _require(connection, """SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        CROSS JOIN (VALUES ('anon'),('authenticated'),('service_role')) r(role_name)
+        WHERE n.nspname='public' AND c.relname=ANY(CAST(:tables AS text[])) AND
+          (pg_catalog.has_any_column_privilege(r.role_name,c.oid,'SELECT,INSERT,UPDATE,REFERENCES') OR
+           pg_catalog.has_table_privilege(r.role_name,c.oid,'INSERT,DELETE,TRUNCATE,TRIGGER')))""",
+        {"tables": list(_PRICE_TABLES)}, code="UNEXPECTED_PRICE_ROLE_GRANT")
+    _require(connection, """SELECT pg_catalog.has_column_privilege('jous_economic_processor',
+        'public.usage_events','cached_input_tokens','SELECT')
+        AND NOT pg_catalog.has_table_privilege('jous_economic_processor',
+        'public.usage_events','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        AND (SELECT array_agg(column_name ORDER BY column_name)=CAST(:economic_columns AS text[])
+          FROM information_schema.column_privileges
+          WHERE table_schema='public' AND table_name='usage_events'
+            AND grantee='jous_economic_processor' AND privilege_type='SELECT')
+        AND NOT EXISTS (SELECT 1 FROM information_schema.column_privileges
+          WHERE table_schema='public' AND table_name='usage_events'
+            AND grantee='jous_economic_processor' AND privilege_type<>'SELECT')""",
+        {"economic_columns": sorted(_ECONOMIC_PROCESSOR_SELECT)})
+    observed_economic_columns = connection.execute(text("""SELECT column_name
+        FROM information_schema.column_privileges WHERE table_schema='public'
+          AND table_name='usage_events' AND grantee='jous_economic_processor'
+          AND privilege_type='SELECT' ORDER BY column_name""")).scalars().all()
+    observed_economic_relations = connection.execute(text("""SELECT privilege_type
+        FROM information_schema.role_table_grants WHERE table_schema='public'
+          AND table_name='usage_events' AND grantee='jous_economic_processor'""")).scalars().all()
+    observed_economic_other_columns = connection.execute(text("""SELECT privilege_type
+        FROM information_schema.column_privileges WHERE table_schema='public'
+          AND table_name='usage_events' AND grantee='jous_economic_processor'
+          AND privilege_type<>'SELECT'""")).scalars().all()
+    if not _economic_acl_matches(observed_economic_columns, observed_economic_relations,
+                                 observed_economic_other_columns):
+        raise DevelopmentMigrationHold("ECONOMIC_PROCESSOR_ALLOWLIST_REJECTED")
+    _require(connection, """SELECT count(*)=6 FROM pg_catalog.pg_roles
+        WHERE rolname=ANY(ARRAY['jous_runtime','jous_security_reader','jous_economic_processor',
+          'anon','authenticated','service_role'])""")
+    for table, expected in (("customer_commercial_price_versions", _VERSION_SELECT),
+                            ("customer_commercial_price_events", _EVENT_SELECT)):
+        _require(connection, """SELECT count(*)=cardinality(CAST(:cols AS text[])) FROM information_schema.column_privileges
+            WHERE table_schema='public' AND table_name=:table AND grantee='jous_runtime'
+              AND privilege_type='SELECT' AND column_name=ANY(CAST(:cols AS text[]))""",
+            {"cols": list(expected), "table": table}, code="RUNTIME_PRICE_GRANT_REJECTED")
+        _require(connection, """SELECT count(*)=cardinality(CAST(:cols AS text[]))
+            FROM information_schema.column_privileges WHERE table_schema='public'
+              AND table_name=:table AND grantee='jous_runtime' AND privilege_type='SELECT'""",
+            {"cols": list(expected), "table": table}, code="RUNTIME_PRICE_GRANT_BROADENED")
+        _require(connection, """SELECT NOT EXISTS (SELECT 1 FROM information_schema.column_privileges
+            WHERE table_schema='public' AND table_name=:table AND grantee='jous_runtime'
+              AND privilege_type<>'SELECT')""", {"table": table},
+            code="RUNTIME_PRICE_PRIVILEGE_BROADENED")
+    _require(connection, """SELECT count(*)=8 FROM information_schema.column_privileges
+        WHERE table_schema='public' AND table_name='route_decisions' AND grantee='jous_runtime'
+          AND column_name=ANY(CAST(:cols AS text[])) AND privilege_type IN ('SELECT','INSERT')
+          AND NOT EXISTS (SELECT 1 FROM information_schema.column_privileges x
+            WHERE x.table_schema='public' AND x.table_name='route_decisions'
+              AND x.grantee='jous_runtime' AND x.column_name=ANY(CAST(:cols AS text[]))
+              AND x.privilege_type NOT IN ('SELECT','INSERT'))
+          AND (SELECT count(*)=8 FROM information_schema.column_privileges
+            WHERE table_schema='public' AND table_name='route_decisions' AND grantee='jous_runtime'
+              AND column_name=ANY(CAST(:cols AS text[])) AND privilege_type IN ('SELECT','INSERT'))""",
+        {"cols": list(_CEPC_COLUMNS)}, code="RUNTIME_CEPC_GRANT_REJECTED")
+    runtime_price_columns = connection.execute(text("""SELECT table_name,column_name,privilege_type
+        FROM information_schema.column_privileges WHERE table_schema='public'
+          AND table_name=ANY(CAST(:tables AS text[])) AND grantee='jous_runtime'"""),
+        {"tables": list(_PRICE_TABLES)}).all()
+    runtime_price_relations = connection.execute(text("""SELECT table_name,privilege_type
+        FROM information_schema.role_table_grants WHERE table_schema='public'
+          AND table_name=ANY(CAST(:tables AS text[])) AND grantee='jous_runtime'"""),
+        {"tables": list(_PRICE_TABLES)}).all()
+    if not _runtime_price_grants_match(
+            [(row[0], row[1], row[2]) for row in runtime_price_columns], runtime_price_relations):
+        raise DevelopmentMigrationHold("RUNTIME_PRICE_GRANTS_NOT_EXACT")
+
+    if not _role_state_matches(_role_snapshot(connection), baseline["roles"]):
+        raise DevelopmentMigrationHold("PREREQUISITE_ROLE_STATE_CHANGED")
+    old_tables = list(baseline["data"])
+    security_post = _security_snapshot(connection, tables=old_tables)
+    expected_columns = [row for row in baseline["security"]["columns"]
+                        if not (row[2] == "route_decisions" and row[3] in _CEPC_COLUMNS)]
+    actual_columns = [row for row in security_post["columns"]
+                      if not (row[2] == "route_decisions" and row[3] in _CEPC_COLUMNS)]
+    if (security_post["relations"] != baseline["security"]["relations"] or
+            actual_columns != expected_columns):
+        raise DevelopmentMigrationHold("PREEXISTING_GRANTS_CHANGED")
+    rls_post = _rls_policy_snapshot(connection)
+    old_rls = [row for row in rls_post["rls"] if row[0] not in _PRICE_TABLES]
+    if old_rls != baseline["rls_policies"]["rls"]:
+        raise DevelopmentMigrationHold("PREEXISTING_RLS_CHANGED")
+    actual_policies = [row for row in rls_post["policies"] if row[1] not in _POLICIES]
+    if actual_policies != baseline["rls_policies"]["policies"]:
+        raise DevelopmentMigrationHold("PREEXISTING_POLICIES_CHANGED")
+    _require(connection, """SELECT count(*)=2 FROM pg_catalog.pg_policies
+        WHERE schemaname='public' AND tablename=ANY(CAST(:tables AS text[]))
+          AND policyname=ANY(CAST(:policies AS text[])) AND cmd='SELECT'
+          AND roles=ARRAY['jous_runtime'] AND permissive='PERMISSIVE'
+          AND qual IS NOT NULL AND with_check IS NULL AND
+        (SELECT count(*)=2 FROM pg_catalog.pg_policies WHERE schemaname='public'
+          AND tablename=ANY(CAST(:tables AS text[])))""",
+        {"tables": list(_PRICE_TABLES), "policies": list(_POLICIES)},
+        code="PRICE_POLICY_CONTRACT_REJECTED")
+    _require(connection, """SELECT count(*)=3 FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+        JOIN pg_catalog.pg_roles owner ON owner.oid=p.proowner
+        JOIN pg_catalog.pg_language l ON l.oid=p.prolang
+        WHERE n.nspname='public' AND p.proname=ANY(CAST(:names AS text[]))
+          AND owner.rolname='postgres' AND l.lanname='plpgsql' AND NOT p.prosecdef
+          AND p.proconfig=ARRAY['search_path=pg_catalog']
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl,
+            pg_catalog.acldefault('f',p.proowner))) a WHERE a.grantee<>p.proowner)""",
+        {"names": list(_FUNCTIONS)}, code="PRICE_FUNCTION_SECURITY_REJECTED")
+    _require(connection, """SELECT count(*)=4 FROM pg_catalog.pg_trigger t
+        JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
+        JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
+        JOIN pg_catalog.pg_namespace pn ON pn.oid=p.pronamespace
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND NOT t.tgisinternal AND t.tgenabled='O'
+          AND ((t.tgname='customer_commercial_price_versions_immutable'
+                AND c.relname='customer_commercial_price_versions'
+                AND p.proname='guard_customer_commercial_price_immutable' AND t.tgtype=27) OR
+               (t.tgname IN ('customer_commercial_price_events_immutable',
+                             'customer_commercial_price_event_guard')
+                AND c.relname='customer_commercial_price_events' AND
+                  ((t.tgname='customer_commercial_price_events_immutable' AND
+                    p.proname='guard_customer_commercial_price_immutable' AND t.tgtype=27) OR
+                   (t.tgname='customer_commercial_price_event_guard' AND
+                    p.proname='validate_customer_price_event' AND t.tgtype=7))) OR
+               (t.tgname='route_decision_customer_price_guard' AND c.relname='route_decisions'
+                AND p.proname='validate_route_decision_customer_price' AND t.tgtype=23))
+          AND pn.nspname='public'""",
+        code="PRICE_TRIGGER_BINDING_REJECTED")
+    _require(connection, """SELECT NOT EXISTS (SELECT 1 FROM information_schema.column_privileges
+        WHERE table_schema='public' AND table_name=ANY(CAST(:tables AS text[]))
+          AND grantee='jous_runtime' AND privilege_type IN ('INSERT','UPDATE','REFERENCES'))""",
+        {"tables": list(_PRICE_TABLES)}, code="RUNTIME_PRICE_PRIVILEGE_BROADENED")
+
+    pre_columns = {table: state["columns"] for table, state in baseline["data"].items()}
+    post_data = _data_snapshot(connection, expected_columns=pre_columns)
+    for table, state in baseline["data"].items():
+        actual = post_data.get(table)
+        if (actual is None or actual["count"] != state["count"] or
+                actual["digest"] != state["digest"]):
+            raise DevelopmentMigrationHold("PREEXISTING_DATA_CHANGED")
+    return {"revision": versions[0], "existing_tables_preserved": len(baseline["data"]),
+            "independent": bool(independent)}
+
+
+def _run_alembic_and_certify(sync_connection, *, authority, config_factory,
+                             upgrade_fn, baseline, certifier):
+    if not sync_connection.in_transaction():
+        raise DevelopmentMigrationHold("CALLER_TRANSACTION_REQUIRED")
+    transaction = sync_connection.get_transaction()
+    cfg = config_factory()
+    cfg.attributes["connection"] = sync_connection
+    cfg.attributes["_jous_controlled_development_authority"] = authority
+    validate_authority(authority, environment="development", command="upgrade",
+                       target=TARGET_REVISION, current_revision=START_REVISION)
+    upgrade_fn(cfg, TARGET_REVISION)
+    certifier(sync_connection, baseline=baseline, independent=False)
+    if not sync_connection.in_transaction() or sync_connection.get_transaction() is not transaction:
+        raise DevelopmentMigrationHold("ALEMBIC_TRANSACTION_OWNERSHIP_LOST")
+
+
+async def execute_operation(engine, authority, *, config_factory=None, upgrade_fn=None,
+                            certifier=certify_release):
+    """Execute one operation with caller-owned transaction and fresh post-check checkout."""
+    validate_authority(authority, environment="development", command="upgrade",
+                       target=TARGET_REVISION, current_revision=START_REVISION)
+    config_factory = config_factory or (lambda: Config(str(Path(__file__).resolve().parents[1] / "alembic.ini")))
+    upgrade_fn = upgrade_fn or command.upgrade
+    async with engine.connect() as preflight:
+        baseline = await preflight.run_sync(capture_prestate)
+    async with engine.connect() as migration:
+        if migration.sync_connection.in_transaction():
+            raise DevelopmentMigrationHold("MIGRATION_CONNECTION_NOT_FRESH")
+        transaction = await migration.begin()
+        try:
+            await migration.run_sync(lambda conn: _run_alembic_and_certify(
+                conn, authority=authority, config_factory=config_factory,
+                upgrade_fn=upgrade_fn, baseline=baseline, certifier=certifier))
+            await transaction.commit()
+        except BaseException:
+            if transaction.is_active:
+                await transaction.rollback()
+            raise
+    await engine.dispose()
+    async with engine.connect() as postcommit:
+        result = await postcommit.run_sync(
+            lambda conn: certifier(conn, baseline=baseline, independent=True))
+    return result
+
+
+async def _run_from_process_environment():
+    global _OPERATOR_ENTRY_ACTIVE
+    engine = None
+    _OPERATOR_ENTRY_ACTIVE = True
+    try:
+        authority = _issue_for_operator_runner()
+        settings = load_controlled_development_migration_settings(authority)
+        connect_args = migration_transport.connection_arguments(settings, authority=authority)
+        url = settings.database_url.get_secret_value()
+        from sqlalchemy.engine import make_url
+        engine = create_async_engine(
+            make_url(url).set(drivername="postgresql+asyncpg"),
+            connect_args=connect_args, pool_size=1, max_overflow=0,
+            pool_pre_ping=False, echo=False, hide_parameters=True)
+        return await execute_operation(engine, authority)
+    finally:
+        if engine is not None:
+            await engine.dispose()
+        # The runner owns the process-scoped migration secret and removes it on exit.
+        os.environ.pop("JOUS_MIGRATION_DATABASE_URL", None)
+        _OPERATOR_ENTRY_ACTIVE = False
+
+
+def main():
+    try:
+        asyncio.run(_run_from_process_environment())
+    except Exception as exc:
+        # Do not render exception args: driver/Alembic errors can contain DSNs.
+        raise SystemExit(f"DEVELOPMENT_MIGRATION_HOLD:{type(exc).__name__}") from None
+
+
+if __name__ == "__main__":
+    main()
