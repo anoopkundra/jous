@@ -29,6 +29,33 @@ from jous_api import migration_transport
 
 _VERSION_SQL = "SELECT version_num FROM public.alembic_version ORDER BY version_num"
 _OPERATOR_ENTRY_ACTIVE = False
+_SAFE_HOLD_CODES = frozenset((
+    "0018_COLUMN_CONTRACT_REJECTED", "0018_COLUMN_DEFINITION_REJECTED",
+    "0018_CONSTRAINT_DEFINITION_REJECTED", "0018_CONSTRAINT_IDENTITY_REJECTED",
+    "0018_EXTRA_TABLE_CONSTRAINT_REJECTED", "0018_EXTRA_TABLE_INDEX_REJECTED",
+    "0018_EXTRA_TABLE_TRIGGER_REJECTED", "0018_FUNCTION_DEFINITION_REJECTED",
+    "0018_FUNCTION_IDENTITY_REJECTED", "0018_INDEX_DEFINITION_REJECTED",
+    "0018_INDEX_IDENTITY_REJECTED", "0018_POLICY_DEFINITION_REJECTED",
+    "0018_POLICY_IDENTITY_REJECTED", "0018_RLS_FORCE_CONTRACT_REJECTED",
+    "0018_TRIGGER_DEFINITION_REJECTED", "0018_TRIGGER_IDENTITY_REJECTED",
+    "ALEMBIC_TRANSACTION_OWNERSHIP_LOST", "ALEMBIC_VERSION_STATE_REJECTED",
+    "CALLER_TRANSACTION_REQUIRED", "DEVELOPMENT_DATABASE_IDENTITY_REJECTED",
+    "DEVELOPMENT_RLS_PRESTATE_REJECTED", "DEVELOPMENT_ROLE_STATE_REJECTED",
+    "DEVELOPMENT_START_REVISION_REJECTED", "DEVELOPMENT_TARGET_IDENTITY_REJECTED",
+    "ECONOMIC_PROCESSOR_ALLOWLIST_REJECTED", "MIGRATION_CERTIFICATION_REJECTED",
+    "MIGRATION_CONNECTION_NOT_FRESH", "NEW_PRICE_TABLES_NOT_EMPTY",
+    "POST_MIGRATION_REVISION_REJECTED", "PREEXISTING_COLUMN_REMOVED",
+    "PREEXISTING_DATA_CHANGED", "PREEXISTING_GRANTS_CHANGED",
+    "PREEXISTING_POLICIES_CHANGED", "PREEXISTING_RLS_CHANGED",
+    "PREREQUISITE_ROLE_STATE_CHANGED", "PRICE_FUNCTION_SECURITY_REJECTED",
+    "PRICE_INDEX_CONTRACT_REJECTED", "PRICE_POLICY_CONTRACT_REJECTED",
+    "PRICE_TRIGGER_BINDING_REJECTED", "PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE",
+    "PUBLISHED_MIGRATION_CONTRACT_UNAVAILABLE", "ROUTE_DECISIONS_OWNER_REJECTED",
+    "RUNTIME_CEPC_GRANT_REJECTED", "RUNTIME_PRICE_GRANTS_NOT_EXACT",
+    "RUNTIME_PRICE_GRANT_BROADENED", "RUNTIME_PRICE_GRANT_REJECTED",
+    "RUNTIME_PRICE_PRIVILEGE_BROADENED", "SECURITY_READER_PRICE_ACCESS_REJECTED",
+    "UNEXPECTED_PRICE_ROLE_GRANT",
+))
 _SAFE_REJECTION_CODES = frozenset((
     "DEVELOPMENT_MIGRATION_AUTHORITY_CLOSED",
     "DEVELOPMENT_MIGRATION_ISSUER_CLOSED",
@@ -40,6 +67,11 @@ _SAFE_REJECTION_CODES = frozenset((
     "CALLER_TRANSACTION_OWNERSHIP_LOST",
 ))
 _PRICE_TABLES = ("customer_commercial_price_versions", "customer_commercial_price_events")
+_CHAIN_NEW_TABLES = frozenset((
+    "supplier_economic_evidence", "economic_reconciliation_results",
+    "provider_connections", "provider_connection_events",
+    "provider_data_transmission_authorizations", *_PRICE_TABLES,
+))
 _CEPC_COLUMNS = ("customer_price_authority_id", "customer_price_authority_version",
                  "customer_price_authority_digest", "customer_effective_cost_usd")
 _CONSTRAINTS = (
@@ -681,6 +713,418 @@ def _security_snapshot(connection, tables=None):
             "columns": [tuple(row) for row in columns]}
 
 
+def _preexisting_grants_match(baseline, actual):
+    """Compare the captured predecessor ACL with the exact published additions."""
+    additions = {
+        ("jous_economic_processor", "public", "tasks", column, "SELECT", "NO")
+        for column in ("id", "organization_id", "project_id", "actor_user_id",
+                       "dispatch_claim_id", "dispatch_deadline_at")
+    }
+    additions.update((role, "public", "route_pricing_versions", "cached_input_price_per_1m", "SELECT", "NO")
+                     for role in ("jous_runtime", "jous_economic_processor"))
+    additions.add(("jous_economic_processor", "public", "usage_events", "cached_input_tokens", "SELECT", "NO"))
+    additions.update(("jous_runtime", "public", "route_decisions", column, privilege, "NO")
+                     for column in _CEPC_COLUMNS for privilege in ("SELECT", "INSERT"))
+    before = set(baseline["columns"])
+    return (len(before) == len(baseline["columns"]) and not before.intersection(additions) and
+            len(set(actual["columns"])) == len(actual["columns"]) and
+            set(actual["columns"]) == before | additions and
+            actual["relations"] == baseline["relations"])
+
+
+def _rls_continuity_matches(baseline, actual):
+    """Require exact captured RLS state plus the seven published new tables."""
+    before = {row[0]: tuple(row[1:]) for row in baseline}
+    after = {row[0]: tuple(row[1:]) for row in actual}
+    return (len(before) == len(baseline) and len(after) == len(actual) and
+            not set(before).intersection(_CHAIN_NEW_TABLES) and
+            after == {**before, **{name: (True, True) for name in _CHAIN_NEW_TABLES}})
+
+
+def _static_migration_sql(node, constants):
+    """Resolve only inert string literals and known formatting in published migrations."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in constants:
+        return constants[node.id]
+    if isinstance(node, ast.JoinedStr):
+        return "".join(_static_migration_sql(x.value, constants)
+                       if isinstance(x, ast.FormattedValue)
+                       else _static_migration_sql(x, constants) for x in node.values)
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and
+            node.func.attr == "replace" and len(node.args) == 2 and not node.keywords):
+        return _static_migration_sql(node.func.value, constants).replace(
+            *(_static_migration_sql(arg, constants) for arg in node.args))
+    raise ValueError("unsupported static migration SQL")
+
+
+def _policy_body(statement, keyword):
+    match = re.search(r"\b" + keyword + r"\s*\(", statement, re.I)
+    if match is None:
+        return None
+    start = match.end()
+    depth, quoted, i = 1, False, start
+    while i < len(statement):
+        char = statement[i]
+        if char == "'":
+            if quoted and i + 1 < len(statement) and statement[i + 1] == "'":
+                i += 1
+            else:
+                quoted = not quoted
+        elif not quoted and char == "(":
+            depth += 1
+        elif not quoted and char == ")":
+            depth -= 1
+            if not depth:
+                return statement[start:i]
+        i += 1
+    raise ValueError("unbalanced published policy")
+
+
+def _policy_sql_tokens(value):
+    """Tokenize without changing expression structure or literal contents."""
+    if value is None:
+        return None
+    pattern = re.compile(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|"
+                         r"[A-Za-z_][A-Za-z0-9_$]*|\d+(?:\.\d+)?|"
+                         r"::|->>|->|#>>|#>|<=|>=|<>|!=|\|\||:=|"
+                         r"[~!@#%^&|`?+*/<>=-]+|[^\s]")
+    raw = pattern.findall(value)
+    if any(token in ("'", '"') for token in raw):
+        raise ValueError("unterminated SQL quote")
+    tokens = tuple(token if token.startswith(("'", '"')) else token.casefold()
+                   for token in raw)
+    if tokens.count("(") != tokens.count(")"):
+        raise ValueError("unbalanced policy expression")
+    depth = 0
+    for token in tokens:
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("unbalanced policy expression")
+    # Remove balanced wrappers only when they enclose the complete expression.
+    while len(tokens) >= 2 and tokens[0] == "(" and tokens[-1] == ")":
+        depth = 0
+        wraps_all = True
+        for index, token in enumerate(tokens):
+            if token == "(":
+                depth += 1
+            elif token == ")":
+                depth -= 1
+                if depth == 0 and index != len(tokens) - 1:
+                    wraps_all = False
+                    break
+        if not wraps_all:
+            break
+        tokens = tokens[1:-1]
+    return tokens
+
+
+def _normalize_policy_sql(value):
+    """Compatibility name for strict lexical policy comparison."""
+    return _policy_sql_tokens(value)
+
+
+_CHAIN_UUID_POLICY_FIELDS = frozenset({
+    (("tasks", "jous_tasks_economic_processor_dispatch_claim_select"), "USING"),
+    (("route_decisions", "jous_route_decisions_pre_dispatch_economic_select"), "USING"),
+    (("provider_connections", "jous_provider_connections_select"), "USING"),
+    (("provider_connections", "jous_provider_connections_insert"), "WITH_CHECK"),
+    (("provider_connections", "jous_provider_connections_update"), "USING"),
+    (("provider_connections", "jous_provider_connections_update"), "WITH_CHECK"),
+    (("provider_connection_events", "jous_provider_connection_events_insert"), "WITH_CHECK"),
+    (("provider_data_transmission_authorizations", "jous_provider_transmission_select"), "USING"),
+    (("provider_data_transmission_authorizations", "jous_provider_transmission_insert"), "WITH_CHECK"),
+    (("provider_data_transmission_authorizations", "jous_provider_transmission_revoke"), "USING"),
+    (("provider_data_transmission_authorizations", "jous_provider_transmission_revoke"), "WITH_CHECK"),
+    (("provider_connections", "jous_provider_connections_processor_select"), "USING"),
+    (("provider_data_transmission_authorizations", "jous_provider_transmission_processor_select"), "USING"),
+    (("customer_commercial_price_versions", "jous_customer_price_select"), "USING"),
+    (("customer_commercial_price_events", "jous_customer_price_events_select"), "USING"),
+})
+
+
+def _policy_uuid_catalog_variants(policy_key, field, expression):
+    """Return source plus finite UUID deparse variants for this exact field."""
+    if not (isinstance(policy_key, tuple) and len(policy_key) == 2 and
+            all(isinstance(part, str) and part for part in policy_key)):
+        raise ValueError("invalid policy identity")
+    source = _policy_sql_tokens(expression)
+    if source is None:
+        return frozenset((None,))
+    variants = {source}
+    if (policy_key, field) not in _CHAIN_UUID_POLICY_FIELDS:
+        return frozenset(variants)
+
+    # Variants are generated separately for each source-derived (table, name,
+    # field) contract. Only the two UUID type spellings used by this chain are
+    # accepted; no function, operator, identifier, or arbitrary schema is folded.
+    casts = []
+    index = 0
+    while index < len(source):
+        if source[index:index + 2] != ("cast", "("):
+            index += 1
+            continue
+        depth, end, split = 1, index + 2, None
+        while end < len(source) and depth:
+            token = source[end]
+            if token == "(":
+                depth += 1
+            elif token == ")":
+                depth -= 1
+            elif depth == 1 and token == "as" and split is None:
+                split = end
+            end += 1
+        if depth or split is None:
+            raise ValueError("invalid policy CAST expression")
+        type_tokens = source[split + 1:end - 1]
+        if type_tokens not in (("uuid",), ("pg_catalog", ".", "uuid")):
+            index = end
+            continue
+        operand = source[index + 2:split]
+        if not operand:
+            raise ValueError("empty policy CAST expression")
+        # The only published UUID cast operand in these contracts is one
+        # complete pg_catalog.current_setting(...) call. Do not apply the
+        # CAST/postfix spelling variant to arbitrary expression operands.
+        if (len(operand) < 5 or operand[:4] != ("pg_catalog", ".", "current_setting", "(") or
+                operand[-1] != ")"):
+            index = end
+            continue
+        operand_depth = 0
+        operand_wraps_call = True
+        for operand_index, token in enumerate(operand[3:], start=3):
+            if token == "(":
+                operand_depth += 1
+            elif token == ")":
+                operand_depth -= 1
+                if operand_depth == 0 and operand_index != len(operand) - 1:
+                    operand_wraps_call = False
+                    break
+                if operand_depth < 0:
+                    operand_wraps_call = False
+                    break
+        if not operand_wraps_call or operand_depth != 0:
+            index = end
+            continue
+        casts.append((index, end, operand))
+        index = end
+
+    # All combinations are finite and local to the exact policy field. Include
+    # both source CAST and the two explicitly permitted catalog spellings.
+    variants_for_cast = []
+    for start, end, operand in casts:
+        variants_for_cast.append((source[start:end],
+                                  operand + ("::", "uuid"),
+                                  ("(",) + operand + (")", "::", "uuid")))
+
+    def build_variants(index, cursor, prefix):
+        if index == len(casts):
+            variants.add(prefix + source[cursor:])
+            return
+        start, end, _ = casts[index]
+        for replacement in variants_for_cast[index]:
+            build_variants(index + 1, end, prefix + source[cursor:start] + replacement)
+
+    build_variants(0, 0, ())
+    return frozenset(variants)
+
+
+def _chain_policy_contract():
+    """Read exactly the published policy statements without executing migrations."""
+    directory = Path(__file__).resolve().parents[1] / "migrations" / "versions"
+    files = ("0010_reconciliation_evidence.py", "0011_pre_dispatch_economic_authority.py",
+             "0012_provider_connections.py", "0015_openai_data_transmission.py",
+             "0016_customer_direct_reference_pricing.py", "0018_customer_commercial_price_authority.py")
+    statements = []
+    for filename in files:
+        module = ast.parse((directory / filename).read_text(encoding="utf-8"))
+        constants = {}
+        for node in module.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            names = [x.id for x in node.targets if isinstance(x, ast.Name)]
+            if not names:
+                continue
+            if names[0] == "UPGRADE_SQL" and isinstance(node.value, ast.Tuple):
+                for part in node.value.elts:
+                    try:
+                        value = _static_migration_sql(part, constants)
+                    except ValueError:
+                        # Every UPGRADE_SQL member in the published chain is
+                        # required to be statically resolvable. Never skip a
+                        # possibly security-relevant statement.
+                        raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
+                    if re.match(r"\s*CREATE\s+POLICY\b", value, re.I):
+                        statements.append(value)
+            else:
+                try:
+                    value = _static_migration_sql(node.value, constants)
+                except ValueError:
+                    continue
+                constants[names[0]] = value
+                if names[0] in ("_TASK_SELECT", "_DECISION_SELECT"):
+                    statements.append(value)
+    result = {}
+    pattern = r"\s*CREATE\s+POLICY\s+(\w+)\s+ON\s+public\.(\w+)\s+AS\s+(\w+)\s+FOR\s+(\w+)\s+TO\s+(\w+)"
+    for statement in statements:
+        match = re.match(pattern, statement, re.I)
+        if not match:
+            raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
+        name, table, permissive, operation, role = match.groups()
+        key = (table, name)
+        using = _policy_body(statement, "USING")
+        check = _policy_body(statement, r"WITH\s+CHECK")
+        # Validate tokenization now so malformed/unsupported source fails closed;
+        # preserve the source expression itself for finite field-scoped variants.
+        _policy_sql_tokens(using)
+        _policy_sql_tokens(check)
+        result[key] = (table, name, permissive.upper(), (role,), operation.upper(), using, check)
+    if len(result) != 17:
+        raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
+    return result
+
+
+def _chain_new_table_acl_contract():
+    """Resolve the seven new tables' explicit table/column grants from source."""
+    directory = Path(__file__).resolve().parents[1] / "migrations" / "versions"
+    files = ("0010_reconciliation_evidence.py", "0012_provider_connections.py",
+             "0015_openai_data_transmission.py", "0016_customer_direct_reference_pricing.py",
+             "0018_customer_commercial_price_authority.py")
+    result = set()
+    for filename in files:
+        module = ast.parse((directory / filename).read_text(encoding="utf-8"))
+        for node in module.body:
+            if not (isinstance(node, ast.Assign) and
+                    any(isinstance(x, ast.Name) and x.id == "UPGRADE_SQL" for x in node.targets) and
+                    isinstance(node.value, ast.Tuple)):
+                continue
+            for part in node.value.elts:
+                if not (isinstance(part, ast.Constant) and isinstance(part.value, str)):
+                    continue
+                statement = part.value.strip()
+                if not re.match(r"GRANT\s", statement, re.I):
+                    continue
+                match = re.fullmatch(
+                    r"GRANT\s+(\w+)(?:\s*\(([^)]*)\))?\s+ON\s+(.+?)\s+TO\s+([\w,]+)",
+                    statement, re.I | re.S)
+                if not match:
+                    raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
+                privilege, columns, targets, grantees = match.groups()
+                tables = [x.strip().removeprefix("public.") for x in targets.split(",")]
+                for table in tables:
+                    if table not in _CHAIN_NEW_TABLES:
+                        continue
+                    for grantee in grantees.split(","):
+                        for column in ([x.strip() for x in columns.split(",")] if columns else [None]):
+                            result.add((table, column, "postgres", grantee, privilege.upper(), False))
+    if {row[0] for row in result} != _CHAIN_NEW_TABLES:
+        raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
+    return result
+
+
+def _catalog_acl_snapshot(connection, tables):
+    """Capture explicit non-owner table and column ACLs, including PUBLIC and all roles."""
+    rows = connection.execute(text("""SELECT c.relname, NULL::text,
+        pg_catalog.pg_get_userbyid(a.grantor),
+        CASE WHEN a.grantee=0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee) END,
+        a.privilege_type, a.is_grantable
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(c.relacl,pg_catalog.acldefault('r',c.relowner))) a
+        WHERE n.nspname='public' AND c.relname=ANY(CAST(:tables AS text[])) AND a.grantee<>c.relowner
+        UNION ALL
+        SELECT c.relname,att.attname,pg_catalog.pg_get_userbyid(a.grantor),
+        CASE WHEN a.grantee=0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee) END,
+        a.privilege_type,a.is_grantable
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        JOIN pg_catalog.pg_attribute att ON att.attrelid=c.oid AND att.attnum>0 AND NOT att.attisdropped
+        CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(att.attacl,CAST('{}' AS pg_catalog.aclitem[]))) a
+        WHERE n.nspname='public' AND c.relname=ANY(CAST(:tables AS text[])) AND a.grantee<>c.relowner"""),
+        {"tables": list(tables)}).all()
+    return [tuple(row) for row in rows]
+
+
+def _catalog_owner_acl_snapshot(connection, tables):
+    """Capture owner ACL rows separately so predecessor ownership grants remain continuous."""
+    rows = connection.execute(text("""SELECT c.relname,NULL::text,
+        pg_catalog.pg_get_userbyid(a.grantor),pg_catalog.pg_get_userbyid(a.grantee),
+        a.privilege_type,a.is_grantable
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        CROSS JOIN LATERAL pg_catalog.aclexplode(
+          COALESCE(c.relacl,pg_catalog.acldefault('r',c.relowner))) a
+        WHERE n.nspname='public' AND c.relname=ANY(CAST(:tables AS text[]))
+          AND a.grantee=c.relowner
+        UNION ALL
+        SELECT c.relname,att.attname,pg_catalog.pg_get_userbyid(a.grantor),
+        pg_catalog.pg_get_userbyid(a.grantee),a.privilege_type,a.is_grantable
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        JOIN pg_catalog.pg_attribute att ON att.attrelid=c.oid AND att.attnum>0 AND NOT att.attisdropped
+        CROSS JOIN LATERAL pg_catalog.aclexplode(
+          COALESCE(att.attacl,CAST('{}' AS pg_catalog.aclitem[]))) a
+        WHERE n.nspname='public' AND c.relname=ANY(CAST(:tables AS text[]))
+          AND a.grantee=c.relowner"""), {"tables": list(tables)}).all()
+    return [tuple(row) for row in rows]
+
+
+def _owner_acl_continuity_matches(baseline, actual):
+    before, after = set(baseline), set(actual)
+    return len(before) == len(baseline) and len(after) == len(actual) and before == after
+
+
+def _catalog_acl_continuity_matches(baseline, actual, new_acl):
+    """Compare all non-owner ACLs against the exact published predecessor and new-table grants."""
+    additions = {("tasks", col, "postgres", "jous_economic_processor", "SELECT", False)
+                 for col in ("id", "organization_id", "project_id", "actor_user_id",
+                             "dispatch_claim_id", "dispatch_deadline_at")}
+    additions.update(("route_pricing_versions", "cached_input_price_per_1m", "postgres", role, "SELECT", False)
+                     for role in ("jous_runtime", "jous_economic_processor"))
+    additions.add(("usage_events", "cached_input_tokens", "postgres", "jous_economic_processor", "SELECT", False))
+    additions.update(("route_decisions", col, "postgres", "jous_runtime", privilege, False)
+                     for col in _CEPC_COLUMNS for privilege in ("SELECT", "INSERT"))
+    before, after = set(baseline), set(actual)
+    return (len(before) == len(baseline) and len(after) == len(actual) and
+            not before.intersection(additions | new_acl) and
+            after == before | additions | new_acl)
+
+
+def _policy_continuity_matches(baseline, actual, expected_delta):
+    def metadata(row):
+        table, name, permissive, roles, operation, using, check = row
+        return (table, name, permissive, tuple(roles), operation)
+
+    def expression_pair(row):
+        return (_policy_sql_tokens(row[5]), _policy_sql_tokens(row[6]))
+
+    try:
+        before = {tuple(row[:2]): row for row in baseline}
+        after = {tuple(row[:2]): row for row in actual}
+        if (len(before) != len(baseline) or len(after) != len(actual) or
+                set(before).intersection(expected_delta) or
+                set(after) != set(before) | set(expected_delta)):
+            return False
+        # Existing policies must remain lexically identical apart from
+        # whitespace, unquoted case, and balanced whole-expression wrappers.
+        for key, old in before.items():
+            new = after[key]
+            if metadata(old) != metadata(new) or expression_pair(old) != expression_pair(new):
+                return False
+        # New policies use only variants generated for their exact source key
+        # and field. The comparison never shares a variant across policy rows.
+        for key, expected in expected_delta.items():
+            found = after[key]
+            if metadata(expected) != metadata(found):
+                return False
+            for field, index in (("USING", 5), ("WITH_CHECK", 6)):
+                allowed = _policy_uuid_catalog_variants(key, field, expected[index])
+                if _policy_sql_tokens(found[index]) not in allowed:
+                    return False
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 def _rls_policy_snapshot(connection):
     rls = connection.execute(text("""SELECT c.relname,c.relrowsecurity,c.relforcerowsecurity
         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
@@ -709,9 +1153,12 @@ def capture_prestate(connection):
                        ("jous_disposable_database_sentinel", "alembic_version")]
     if not application_rls or any(not row[1] or not row[2] for row in application_rls):
         raise DevelopmentMigrationHold("DEVELOPMENT_RLS_PRESTATE_REJECTED")
-    return {"revision": revision, "data": _data_snapshot(connection),
+    data = _data_snapshot(connection)
+    return {"revision": revision, "data": data,
             "roles": roles,
             "security": _security_snapshot(connection),
+            "catalog_acl": _catalog_acl_snapshot(connection, data),
+            "catalog_owner_acl": _catalog_owner_acl_snapshot(connection, data),
             "rls_policies": _rls_policy_snapshot(connection)}
 
 
@@ -909,19 +1356,46 @@ def certify_release(connection, *, baseline, independent=False):
         raise DevelopmentMigrationHold("PREREQUISITE_ROLE_STATE_CHANGED")
     old_tables = list(baseline["data"])
     security_post = _security_snapshot(connection, tables=old_tables)
-    expected_columns = [row for row in baseline["security"]["columns"]
-                        if not (row[2] == "route_decisions" and row[3] in _CEPC_COLUMNS)]
-    actual_columns = [row for row in security_post["columns"]
-                      if not (row[2] == "route_decisions" and row[3] in _CEPC_COLUMNS)]
-    if (security_post["relations"] != baseline["security"]["relations"] or
-            actual_columns != expected_columns):
+    if not _preexisting_grants_match(baseline["security"], security_post):
+        raise DevelopmentMigrationHold("PREEXISTING_GRANTS_CHANGED")
+    _require(connection, """SELECT count(*)=7 AND pg_catalog.bool_and(
+        pg_catalog.pg_get_userbyid(c.relowner)='postgres')
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relkind='r' AND c.relname=ANY(CAST(:tables AS text[]))""",
+        {"tables": list(_CHAIN_NEW_TABLES)})
+    _require(connection, """SELECT count(*)=7 AND pg_catalog.bool_and(
+        NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(
+          COALESCE(c.relacl,pg_catalog.acldefault('r',c.relowner))) actual
+          WHERE actual.grantee=c.relowner AND NOT EXISTS (
+            SELECT 1 FROM pg_catalog.aclexplode(pg_catalog.acldefault('r',c.relowner)) expected
+            WHERE (expected.grantor,expected.grantee,expected.privilege_type,expected.is_grantable)=
+                  (actual.grantor,actual.grantee,actual.privilege_type,actual.is_grantable)))
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(pg_catalog.acldefault('r',c.relowner)) expected
+          WHERE expected.grantee=c.relowner AND NOT EXISTS (
+            SELECT 1 FROM pg_catalog.aclexplode(
+              COALESCE(c.relacl,pg_catalog.acldefault('r',c.relowner))) actual
+            WHERE (actual.grantor,actual.grantee,actual.privilege_type,actual.is_grantable)=
+                  (expected.grantor,expected.grantee,expected.privilege_type,expected.is_grantable)))
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute att
+          CROSS JOIN LATERAL pg_catalog.aclexplode(
+            COALESCE(att.attacl,CAST('{}' AS pg_catalog.aclitem[]))) a
+          WHERE att.attrelid=c.oid AND att.attnum>0 AND NOT att.attisdropped
+            AND a.grantee=c.relowner))
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relkind='r' AND c.relname=ANY(CAST(:tables AS text[]))""",
+        {"tables": list(_CHAIN_NEW_TABLES)}, code="NEW_TABLE_OWNER_ACL_REJECTED")
+    catalog_acl = _catalog_acl_snapshot(connection, set(old_tables) | _CHAIN_NEW_TABLES)
+    if not _catalog_acl_continuity_matches(baseline["catalog_acl"], catalog_acl,
+                                           _chain_new_table_acl_contract()):
+        raise DevelopmentMigrationHold("PREEXISTING_GRANTS_CHANGED")
+    if not _owner_acl_continuity_matches(baseline["catalog_owner_acl"],
+                                         _catalog_owner_acl_snapshot(connection, old_tables)):
         raise DevelopmentMigrationHold("PREEXISTING_GRANTS_CHANGED")
     rls_post = _rls_policy_snapshot(connection)
-    old_rls = [row for row in rls_post["rls"] if row[0] not in _PRICE_TABLES]
-    if old_rls != baseline["rls_policies"]["rls"]:
+    if not _rls_continuity_matches(baseline["rls_policies"]["rls"], rls_post["rls"]):
         raise DevelopmentMigrationHold("PREEXISTING_RLS_CHANGED")
-    actual_policies = [row for row in rls_post["policies"] if row[1] not in _POLICIES]
-    if actual_policies != baseline["rls_policies"]["policies"]:
+    if not _policy_continuity_matches(baseline["rls_policies"]["policies"],
+                                      rls_post["policies"], _chain_policy_contract()):
         raise DevelopmentMigrationHold("PREEXISTING_POLICIES_CHANGED")
     _require(connection, """SELECT count(*)=2 FROM pg_catalog.pg_policies
         WHERE schemaname='public' AND tablename=ANY(CAST(:tables AS text[]))
@@ -1056,6 +1530,9 @@ def main():
         if (type(exc) is DevelopmentMigrationRejected and len(exc.args) == 1 and
                 type(exc.args[0]) is str and exc.args[0] in _SAFE_REJECTION_CODES):
             message += f":{exc.args[0]}"
+        elif (type(exc) is DevelopmentMigrationHold and len(exc.args) == 1 and
+              type(exc.args[0]) is str and exc.args[0] in _SAFE_HOLD_CODES):
+            message += f"\nSAFE_HOLD_CODE={exc.args[0]}"
         raise SystemExit(message) from None
 
 

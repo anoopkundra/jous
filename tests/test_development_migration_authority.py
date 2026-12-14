@@ -476,6 +476,26 @@ class RunnerTransactionTests(unittest.TestCase):
                     operator_runner.main()
                 self.assertEqual(str(caught.exception), expected)
 
+    def test_entrypoint_only_reports_allowlisted_hold_codes(self):
+        nested = DevelopmentMigrationHold("PREEXISTING_GRANTS_CHANGED")
+        nested.__cause__ = RuntimeError("nested password=secret")
+        for error, expected in (
+            (DevelopmentMigrationHold("PREEXISTING_GRANTS_CHANGED"),
+             "DEVELOPMENT_MIGRATION_HOLD:DevelopmentMigrationHold\nSAFE_HOLD_CODE=PREEXISTING_GRANTS_CHANGED"),
+            (nested, "DEVELOPMENT_MIGRATION_HOLD:DevelopmentMigrationHold\nSAFE_HOLD_CODE=PREEXISTING_GRANTS_CHANGED"),
+            (DevelopmentMigrationHold("unknown password=secret"), "DEVELOPMENT_MIGRATION_HOLD:DevelopmentMigrationHold"),
+            (DevelopmentMigrationHold("PREEXISTING_GRANTS_CHANGED", "password=secret"),
+             "DEVELOPMENT_MIGRATION_HOLD:DevelopmentMigrationHold"),
+            (RuntimeError("PREEXISTING_GRANTS_CHANGED"), "DEVELOPMENT_MIGRATION_HOLD:RuntimeError"),
+        ):
+            with self.subTest(error=error.args):
+                async def fail():
+                    raise error
+                with patch.object(operator_runner, "_run_from_process_environment", fail), \
+                     self.assertRaises(SystemExit) as caught:
+                    operator_runner.main()
+                self.assertEqual(str(caught.exception), expected)
+
     def test_alembic_exception_rolls_back_and_never_commits(self):
         engine = _Engine()
         calls = []
@@ -518,6 +538,259 @@ class RunnerTransactionTests(unittest.TestCase):
         self.assertEqual(cert_calls, [False, True])
         self.assertEqual(engine.index, 3)
         self.assertEqual(engine.disposals, 1)
+
+
+class MigrationContinuityTests(unittest.TestCase):
+    def test_policy_lexing_preserves_expression_structure_and_identity(self):
+        normalize = operator_runner._normalize_policy_sql
+        self.assertEqual(normalize("A = 'x y'"), normalize("a='x y'"))
+        self.assertEqual(normalize("((A = 'x y'))"), normalize("a='x y'"))
+        self.assertNotEqual(normalize("a='x y'"), normalize("a='x  y'"))
+        self.assertNotEqual(normalize("a IS NULL"), normalize("a ISNULL"))
+        self.assertNotEqual(normalize("a='X'"), normalize("a='x'"))
+        self.assertNotEqual(normalize('"QuotedName"=a'), normalize('"quotedname"=a'))
+        self.assertNotEqual(normalize('a="QuotedName"'), normalize('a="quotedname"'))
+
+        unequal = (
+            ("a AND (b OR c)", "(a AND b) OR c"),
+            ("NOT (a AND b)", "(NOT a) AND b"),
+            ("a AND (b AND c)", "(a AND b) AND c"),
+            ("a = b", "a <> b"),
+            ("doc ->> 'x'", "doc -> > 'x'"),
+            ("x ~ 'abc'", "x !~ 'abc'"),
+            ("f(a,b)", "f(a)"),
+            ("schema_a.f(x)", "schema_b.f(x)"),
+            ("pg_catalog.current_setting('x',true)", "current_setting('x',true)"),
+            ("CAST(x AS uuid)", "x::uuid"),
+            ("CAST(x AS evil.uuid)", "x::uuid"),
+        )
+        for left, right in unequal:
+            self.assertNotEqual(normalize(left), normalize(right), (left, right))
+
+    def test_uuid_catalog_variants_are_finite_and_policy_field_scoped(self):
+        delta = operator_runner._chain_policy_contract()
+        key = ("tasks", "jous_tasks_economic_processor_dispatch_claim_select")
+        source = delta[key][5]
+        variants = operator_runner._policy_uuid_catalog_variants(key, "USING", source)
+        self.assertIn(operator_runner._normalize_policy_sql(source), variants)
+        self.assertTrue(any("::" in variant and "uuid" in variant for variant in variants))
+        self.assertNotEqual(operator_runner._normalize_policy_sql(
+            "CAST(x AS pg_catalog.uuid)"), operator_runner._normalize_policy_sql("x::uuid"))
+        self.assertEqual(operator_runner._policy_uuid_catalog_variants(
+            key, "USING", "CAST(x AS pg_catalog.uuid)"),
+            frozenset((operator_runner._normalize_policy_sql("CAST(x AS pg_catalog.uuid)"),)))
+
+        simple_key = ("supplier_economic_evidence", "supplier_economic_evidence_processor_select")
+        simple = delta[simple_key][5]
+        self.assertEqual(operator_runner._policy_uuid_catalog_variants(
+            simple_key, "USING", "CAST(x AS pg_catalog.uuid)"),
+            frozenset((operator_runner._normalize_policy_sql("CAST(x AS pg_catalog.uuid)"),)))
+        for custom in ("evil.uuid", "custom.uuid", "other_schema.uuid"):
+            expected = f"CAST(x AS {custom})"
+            actual = "x::uuid"
+            self.assertNotIn(operator_runner._normalize_policy_sql(actual),
+                             operator_runner._policy_uuid_catalog_variants(key, "USING", expected))
+        self.assertNotEqual(operator_runner._normalize_policy_sql("NULL"),
+                            operator_runner._normalize_policy_sql("NULL::uuid"))
+        self.assertNotEqual(operator_runner._normalize_policy_sql("'x'"),
+                            operator_runner._normalize_policy_sql("'x'::text"))
+
+    def test_all_seventeen_policy_fields_have_source_scoped_contracts(self):
+        delta = operator_runner._chain_policy_contract()
+        self.assertEqual(len(delta), 17)
+        self.assertEqual(len(operator_runner._CHAIN_UUID_POLICY_FIELDS), 15)
+        for key, row in delta.items():
+            self.assertEqual(row[0:2], key)
+            for field, index in (("USING", 5), ("WITH_CHECK", 6)):
+                source = row[index]
+                variants = operator_runner._policy_uuid_catalog_variants(key, field, source)
+                self.assertIn(operator_runner._normalize_policy_sql(source), variants, (key, field))
+                if (key, field) in operator_runner._CHAIN_UUID_POLICY_FIELDS:
+                    self.assertTrue(any("::" in variant and "uuid" in variant
+                                        for variant in variants), (key, field))
+
+        baseline = [("tasks", "old_policy", "PERMISSIVE", ["jous_runtime"],
+                     "SELECT", "true", None)]
+        post = baseline + list(delta.values())
+        self.assertTrue(operator_runner._policy_continuity_matches(baseline, post, delta))
+        # An expression variant belongs only to its own policy and field.
+        key = ("tasks", "jous_tasks_economic_processor_dispatch_claim_select")
+        expected = delta[key]
+        allowed = operator_runner._policy_uuid_catalog_variants(key, "USING", expected[5])
+        catalog = next(value for value in allowed if value != operator_runner._normalize_policy_sql(expected[5]))
+        changed = list(expected)
+        changed[5] = " ".join(catalog)
+        rows = [row for row in post if tuple(row[:2]) != key] + [tuple(changed)]
+        self.assertTrue(operator_runner._policy_continuity_matches(baseline, rows, delta))
+        changed[5] = "unexpected_catalog_expression"
+        rows = [row for row in post if tuple(row[:2]) != key] + [tuple(changed)]
+        self.assertFalse(operator_runner._policy_continuity_matches(baseline, rows, delta))
+
+        # Every field's finite accepted set is checked through the complete
+        # row comparator; no policy can borrow another row's UUID variant.
+        for policy_key, source_row in delta.items():
+            for field, index in (("USING", 5), ("WITH_CHECK", 6)):
+                allowed = operator_runner._policy_uuid_catalog_variants(
+                    policy_key, field, source_row[index])
+                for catalog_tokens in allowed:
+                    accepted = list(source_row)
+                    accepted[index] = None if catalog_tokens is None else " ".join(catalog_tokens)
+                    candidate_rows = [row for row in post if tuple(row[:2]) != policy_key]
+                    candidate_rows.append(tuple(accepted))
+                    self.assertTrue(operator_runner._policy_continuity_matches(
+                        baseline, candidate_rows, delta), (policy_key, field, catalog_tokens))
+            changed_row = list(source_row)
+            changed_row[5] = (source_row[5] or "") + " AND false"
+            candidate_rows = [row for row in post if tuple(row[:2]) != policy_key]
+            candidate_rows.append(tuple(changed_row))
+            self.assertFalse(operator_runner._policy_continuity_matches(
+                baseline, candidate_rows, delta), policy_key)
+
+        simple_key = ("supplier_economic_evidence", "supplier_economic_evidence_processor_select")
+        simple_row = list(delta[simple_key])
+        simple_row[5] = "x::uuid"
+        candidate_rows = [row for row in post if tuple(row[:2]) != simple_key]
+        candidate_rows.append(tuple(simple_row))
+        self.assertFalse(operator_runner._policy_continuity_matches(
+            baseline, candidate_rows, delta))
+
+    def test_exact_policy_delta_and_mutations(self):
+        delta = operator_runner._chain_policy_contract()
+        self.assertEqual(len(delta), 17)
+        self.assertIn(("tasks", "jous_tasks_economic_processor_dispatch_claim_select"), delta)
+        self.assertIn(("route_decisions", "jous_route_decisions_pre_dispatch_economic_select"), delta)
+        baseline = [("tasks", "old_policy", "PERMISSIVE", ["jous_runtime"], "SELECT", "true", None)]
+        post = baseline + list(delta.values())
+        self.assertTrue(operator_runner._policy_continuity_matches(baseline, post, delta))
+        for key in delta:
+            self.assertFalse(operator_runner._policy_continuity_matches(
+                baseline, [row for row in post if tuple(row[:2]) != key], delta))
+        self.assertFalse(operator_runner._policy_continuity_matches(baseline, post + [
+            ("tasks", "unexpected", "PERMISSIVE", ["PUBLIC"], "SELECT", "true", None)], delta))
+        key = ("provider_connections", "jous_provider_connections_insert")
+        original = delta[key]
+        for pos, value in ((0, "wrong_table"), (2, "RESTRICTIVE"), (3, ("PUBLIC",)),
+                           (3, ("jous_runtime", "PUBLIC")), (4, "ALL"),
+                           (5, "true"), (6, "true")):
+            altered = list(original); altered[pos] = value
+            rows = [row for row in post if tuple(row[:2]) != key] + [tuple(altered)]
+            self.assertFalse(operator_runner._policy_continuity_matches(baseline, rows, delta), pos)
+        # Exact catalog shape checks cover the complex expression fields too.
+        key = ("provider_connections", "jous_provider_connections_select")
+        original = delta[key]
+        for pos, replacement in ((5, "true"), (3, ("PUBLIC",)),
+                                 (4, "ALL"), (2, "RESTRICTIVE"), (0, "wrong_table")):
+            altered = list(original); altered[pos] = replacement
+            rows = [row for row in post if tuple(row[:2]) != key] + [tuple(altered)]
+            self.assertFalse(operator_runner._policy_continuity_matches(baseline, rows, delta), pos)
+        key = ("provider_data_transmission_authorizations", "jous_provider_transmission_revoke")
+        original = delta[key]
+        self.assertIsNotNone(original[5])
+        self.assertIsNotNone(original[6])
+        altered = list(original); altered[6] = "true"
+        rows = [row for row in post if tuple(row[:2]) != key] + [tuple(altered)]
+        self.assertFalse(operator_runner._policy_continuity_matches(baseline, rows, delta))
+
+    def test_catalog_acl_contract_detects_extras_and_missing(self):
+        new_acl = operator_runner._chain_new_table_acl_contract()
+        self.assertEqual({row[0] for row in new_acl}, operator_runner._CHAIN_NEW_TABLES)
+        baseline = [("tasks", "id", "postgres", "jous_runtime", "SELECT", False)]
+        additions = {("tasks", col, "postgres", "jous_economic_processor", "SELECT", False)
+                     for col in ("id", "organization_id", "project_id", "actor_user_id",
+                                 "dispatch_claim_id", "dispatch_deadline_at")}
+        additions.update(("route_pricing_versions", "cached_input_price_per_1m", "postgres", role, "SELECT", False)
+                         for role in ("jous_runtime", "jous_economic_processor"))
+        additions.add(("usage_events", "cached_input_tokens", "postgres", "jous_economic_processor", "SELECT", False))
+        additions.update(("route_decisions", col, "postgres", "jous_runtime", privilege, False)
+                         for col in operator_runner._CEPC_COLUMNS for privilege in ("SELECT", "INSERT"))
+        post = baseline + list(additions | new_acl)
+        self.assertTrue(operator_runner._catalog_acl_continuity_matches(baseline, post, new_acl))
+        for row in new_acl | additions:
+            self.assertFalse(operator_runner._catalog_acl_continuity_matches(
+                baseline, [x for x in post if x != row], new_acl))
+        for grantee in ("PUBLIC", "anon", "authenticated", "service_role", "unrelated_role",
+                        "jous_runtime", "jous_economic_processor", "jous_security_reader"):
+            extra = ("provider_connection_events", None, "postgres", grantee, "TRUNCATE", False)
+            self.assertFalse(operator_runner._catalog_acl_continuity_matches(baseline, post + [extra], new_acl))
+        for extra in (("provider_connection_events", "id", "postgres", "unrelated_role", "SELECT", False),
+                      ("provider_connection_events", "id", "postgres", "jous_runtime", "INSERT", True),
+                      ("provider_connection_events", None, "postgres", "jous_runtime", "SELECT", False),
+                      ("provider_connection_events", None, "postgres", "unrelated_role", "SELECT", False),
+                      ("provider_connection_events", "id", "postgres", "jous_runtime", "SELECT", True),
+                      ("provider_connection_events", "id", "postgres", "PUBLIC", "SELECT", True)):
+            self.assertFalse(operator_runner._catalog_acl_continuity_matches(baseline, post + [extra], new_acl))
+
+    def test_preexisting_owner_acl_continuity_is_exact(self):
+        baseline = [("tasks", None, "postgres", "postgres", "SELECT", False)]
+        self.assertTrue(operator_runner._owner_acl_continuity_matches(baseline, list(baseline)))
+        for changed in ([], baseline + [("tasks", "id", "postgres", "postgres", "SELECT", False)],
+                        [("tasks", None, "postgres", "postgres", "SELECT", True)],
+                        [("tasks", None, "postgres", "different_owner", "SELECT", False)]):
+            self.assertFalse(operator_runner._owner_acl_continuity_matches(baseline, changed))
+
+    def test_integrated_migration_continuity_snapshots(self):
+        grants_before = {"relations": [], "columns": []}
+        tasks = ("id", "organization_id", "project_id", "actor_user_id", "dispatch_claim_id", "dispatch_deadline_at")
+        additions = {("jous_economic_processor", "public", "tasks", c, "SELECT", "NO") for c in tasks}
+        additions.update((r, "public", "route_pricing_versions", "cached_input_price_per_1m", "SELECT", "NO")
+                         for r in ("jous_runtime", "jous_economic_processor"))
+        additions.add(("jous_economic_processor", "public", "usage_events", "cached_input_tokens", "SELECT", "NO"))
+        additions.update(("jous_runtime", "public", "route_decisions", c, p, "NO")
+                         for c in operator_runner._CEPC_COLUMNS for p in ("SELECT", "INSERT"))
+        grants_after = {"relations": [], "columns": sorted(additions)}
+        acl_before = []
+        acl_delta = {(table, column, "postgres", role, privilege, False)
+                     for role, _schema, table, column, privilege, _grantable in additions}
+        acl_new = operator_runner._chain_new_table_acl_contract()
+        acl_after = list(acl_delta | acl_new)
+        rls_before = [("tasks", True, True)]
+        rls_after = rls_before + [(x, True, True) for x in operator_runner._CHAIN_NEW_TABLES]
+        policies_before = []
+        policies = operator_runner._chain_policy_contract()
+        policies_after = list(policies.values())
+        def passes(g, r, p, a):
+            return (operator_runner._preexisting_grants_match(grants_before, g) and
+                    operator_runner._rls_continuity_matches(rls_before, r) and
+                    operator_runner._policy_continuity_matches(policies_before, p, policies) and
+                    operator_runner._catalog_acl_continuity_matches(acl_before, a, acl_new))
+        self.assertTrue(passes(grants_after, rls_after, policies_after, acl_after))
+        self.assertFalse(passes({"relations": [], "columns": grants_after["columns"][1:]}, rls_after, policies_after, acl_after))
+        self.assertFalse(passes(grants_after, rls_after[:-1], policies_after, acl_after))
+        self.assertFalse(passes(grants_after, rls_after, policies_after[:-1], acl_after))
+        self.assertFalse(passes(grants_after, rls_after, policies_after, acl_after[:-1]))
+
+    def test_exact_preexisting_grants_and_each_delta(self):
+        base = {"relations": [], "columns": [("jous_runtime", "public", "tasks", "id", "SELECT", "NO")]}
+        additions = {
+            ("jous_economic_processor", "public", "tasks", c, "SELECT", "NO")
+            for c in ("id", "organization_id", "project_id", "actor_user_id",
+                      "dispatch_claim_id", "dispatch_deadline_at")}
+        additions.update((r, "public", "route_pricing_versions", "cached_input_price_per_1m", "SELECT", "NO")
+                         for r in ("jous_runtime", "jous_economic_processor"))
+        additions.add(("jous_economic_processor", "public", "usage_events", "cached_input_tokens", "SELECT", "NO"))
+        additions.update(("jous_runtime", "public", "route_decisions", c, p, "NO")
+                         for c in operator_runner._CEPC_COLUMNS for p in ("SELECT", "INSERT"))
+        complete = {"relations": [], "columns": base["columns"] + sorted(additions)}
+        self.assertTrue(operator_runner._preexisting_grants_match(base, complete))
+        for row in additions:
+            missing = {"relations": [], "columns": [x for x in complete["columns"] if x != row]}
+            self.assertFalse(operator_runner._preexisting_grants_match(base, missing), row)
+        for row in (("jous_economic_processor", "public", "tasks", "id", "UPDATE", "NO"),
+                    ("jous_security_reader", "public", "route_pricing_versions", "cached_input_price_per_1m", "SELECT", "NO"),
+                    ("jous_economic_processor", "public", "usage_events", "cached_input_tokens", "UPDATE", "NO"),
+                    ("jous_runtime", "public", "route_decisions", operator_runner._CEPC_COLUMNS[0], "UPDATE", "NO")):
+            self.assertFalse(operator_runner._preexisting_grants_match(base,
+                {"relations": [], "columns": complete["columns"] + [row]}), row)
+
+    def test_exact_rls_baseline_and_seven_new_tables(self):
+        base = [("tasks", True, True)]
+        new = [(name, True, True) for name in sorted(operator_runner._CHAIN_NEW_TABLES)]
+        self.assertEqual(len(new), 7)
+        self.assertTrue(operator_runner._rls_continuity_matches(base, base + new))
+        self.assertFalse(operator_runner._rls_continuity_matches(base, base + new[:-1]))
+        self.assertFalse(operator_runner._rls_continuity_matches(base, base + new + [("unexpected", True, True)]))
+        self.assertFalse(operator_runner._rls_continuity_matches(base, [("tasks", True, False)] + new))
+        self.assertFalse(operator_runner._rls_continuity_matches(base, base + [(new[0][0], True, False)] + new[1:]))
 
 
 class ExactCommitGateContractTests(unittest.TestCase):
