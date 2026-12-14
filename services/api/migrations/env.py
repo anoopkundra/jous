@@ -136,7 +136,8 @@ def include_name(name, type_, parent_names):
 
 def run_migrations(connection, *, controlled_authority=None):
     if os.environ.get("JOUS_ENVIRONMENT") == "development":
-        command = _alembic_command_name()
+        command = (context.config.attributes.get("_jous_controlled_development_operation")
+                   if controlled_authority is not None else _alembic_command_name())
         revision = context.get_revision_argument()
         current = _current_revision_without_creating_table(connection)
         if controlled_authority is not None:

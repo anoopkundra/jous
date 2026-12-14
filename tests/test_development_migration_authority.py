@@ -1,5 +1,7 @@
 """Offline tests for the one-operation Development migration capability."""
 import asyncio
+import ast
+from contextlib import nullcontext
 import importlib.util
 import json
 import os
@@ -9,6 +11,9 @@ import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from alembic import command
+from alembic.config import Config
+from alembic.runtime.environment import EnvironmentContext
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "services/api/infrastructure"))
@@ -258,6 +263,12 @@ class _SyncConnection:
     def get_transaction(self):
         return self.transaction if self.in_transaction() else None
 
+    def exec_driver_sql(self, statement):
+        class Result:
+            def scalar_one(self): return True
+            def scalars(self): return [START_REVISION]
+        return Result()
+
 
 class _Transaction:
     def __init__(self):
@@ -328,6 +339,142 @@ class RunnerTransactionTests(unittest.TestCase):
         self.assertEqual(calls[0][1], TARGET_REVISION)
         self.assertIs(calls[0][0].attributes["_jous_controlled_development_authority"],
                       self.authority)
+        self.assertEqual(calls[0][0].attributes["_jous_controlled_development_operation"],
+                         "upgrade")
+
+    def test_real_programmatic_upgrade_crosses_controlled_environment(self):
+        conn = _SyncConnection()
+        conn.transaction = _Transaction()
+        seen = []
+        original = development_migration_authority.validate_authority
+        def observe(authority, **kwargs):
+            seen.append(kwargs["command"])
+            return original(authority, **kwargs)
+        executed = []
+        def configure(_self, **_kwargs): pass
+        def begin_transaction(_self): return nullcontext()
+        def run_migrations(_self): executed.append(True)
+        with patch.dict(os.environ, {"JOUS_ENVIRONMENT": "development"}), \
+             patch.object(development_migration_authority, "validate_authority", side_effect=observe), \
+             patch.object(EnvironmentContext, "configure", configure), \
+             patch.object(EnvironmentContext, "begin_transaction", begin_transaction), \
+             patch.object(EnvironmentContext, "run_migrations", run_migrations):
+            _run_alembic_and_certify(conn, authority=self.authority,
+                config_factory=lambda: Config(str(ROOT / "services/api/alembic.ini")),
+                upgrade_fn=command.upgrade, baseline={}, certifier=lambda *a, **k: None)
+        self.assertEqual(seen, ["upgrade"])
+        self.assertEqual(executed, [True])
+        self.assertTrue(conn.transaction.is_active)
+
+    def test_real_handoff_rejects_missing_or_unauthorized_operations(self):
+        for marker in ("missing", None, "downgrade", "stamp", "head", "arbitrary"):
+            with self.subTest(marker=marker):
+                conn = _SyncConnection()
+                conn.transaction = _Transaction()
+                cfg = Config(str(ROOT / "services/api/alembic.ini"))
+                cfg.attributes["connection"] = conn
+                cfg.attributes["_jous_controlled_development_authority"] = self.authority
+                if marker != "missing":
+                    cfg.attributes["_jous_controlled_development_operation"] = marker
+                with patch.dict(os.environ, {"JOUS_ENVIRONMENT": "development"}), \
+                     self.assertRaises(DevelopmentMigrationRejected):
+                    command.upgrade(cfg, TARGET_REVISION)
+
+    def test_sealed_runner_selects_programmatic_upgrade(self):
+        tree = ast.parse((ROOT / "services/api/infrastructure/run_development_migration.py").read_text())
+        operation = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef)
+                         and n.name == "execute_operation")
+        self.assertTrue(any(isinstance(n, ast.Assign) and
+            any(isinstance(t, ast.Name) and t.id == "upgrade_fn" for t in n.targets) and
+            isinstance(n.value, ast.BoolOp) and any(
+                isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name) and
+                v.value.id == "command" and v.attr == "upgrade" for v in n.value.values)
+            for n in ast.walk(operation)))
+        self.assertIs(operator_runner.command.upgrade, command.upgrade)
+
+    def test_generic_programmatic_commands_cannot_use_marker_without_authority(self):
+        for actual in (command.upgrade, command.downgrade, command.stamp, command.current):
+            with self.subTest(actual=actual.__name__):
+                conn = _SyncConnection()
+                conn.transaction = _Transaction()
+                cfg = Config(str(ROOT / "services/api/alembic.ini"))
+                cfg.attributes.update({"connection": conn,
+                    "_jous_controlled_development_operation": "upgrade"})
+                with patch.dict(os.environ, {"JOUS_ENVIRONMENT": "development"}), \
+                     self.assertRaisesRegex(RuntimeError, "DEVELOPMENT_CONNECTION_INJECTION_REJECTED"):
+                    if actual is command.current:
+                        actual(cfg)
+                    else:
+                        actual(cfg, TARGET_REVISION)
+
+    def test_fabricated_authority_cannot_authorize_marker(self):
+        fabricated = object.__new__(ControlledDevelopmentMigrationAuthority)
+        for name, value in (("environment", "development"),
+                            ("purpose", "controlled_managed_migration"),
+                            ("command", "upgrade"),
+                            ("expected_start_revision", START_REVISION),
+                            ("target_revision", TARGET_REVISION),
+                            ("target_identity", DEVELOPMENT_TARGET_IDENTITY)):
+            object.__setattr__(fabricated, name, value)
+        conn = _SyncConnection()
+        conn.transaction = _Transaction()
+        cfg = Config(str(ROOT / "services/api/alembic.ini"))
+        cfg.attributes.update({"connection": conn,
+            "_jous_controlled_development_authority": fabricated,
+            "_jous_controlled_development_operation": "upgrade"})
+        with patch.dict(os.environ, {"JOUS_ENVIRONMENT": "development"}), \
+             self.assertRaises(DevelopmentMigrationRejected):
+            command.upgrade(cfg, TARGET_REVISION)
+
+    def test_wrong_target_environment_and_missing_transaction_rejected(self):
+        for environment, target, active in (("development", "0017_processor_cached_input_acl", True),
+                                             ("production", TARGET_REVISION, True),
+                                             ("development", TARGET_REVISION, False)):
+            with self.subTest(environment=environment, target=target, active=active):
+                conn = _SyncConnection()
+                if active:
+                    conn.transaction = _Transaction()
+                cfg = Config(str(ROOT / "services/api/alembic.ini"))
+                cfg.attributes.update({"connection": conn,
+                    "_jous_controlled_development_authority": self.authority,
+                    "_jous_controlled_development_operation": "upgrade"})
+                with patch.dict(os.environ, {"JOUS_ENVIRONMENT": environment}), \
+                     self.assertRaises((DevelopmentMigrationRejected, RuntimeError)):
+                    command.upgrade(cfg, target)
+
+    def test_real_handoff_rejects_authority_operation_mismatch(self):
+        conn = _SyncConnection()
+        conn.transaction = _Transaction()
+        cfg = Config(str(ROOT / "services/api/alembic.ini"))
+        cfg.attributes.update({"connection": conn,
+            "_jous_controlled_development_authority": self.authority,
+            "_jous_controlled_development_operation": "upgrade"})
+        object.__setattr__(self.authority, "command", "downgrade")
+        with patch.dict(os.environ, {"JOUS_ENVIRONMENT": "development"}), \
+             self.assertRaises(DevelopmentMigrationRejected):
+            command.upgrade(cfg, TARGET_REVISION)
+
+    def test_entrypoint_only_reports_allowlisted_rejection_codes(self):
+        nested = DevelopmentMigrationRejected("CALLER_TRANSACTION_REQUIRED")
+        nested.__cause__ = RuntimeError("nested password=secret")
+        cases = (
+            (DevelopmentMigrationRejected("CALLER_TRANSACTION_REQUIRED"),
+             "DEVELOPMENT_MIGRATION_HOLD:DevelopmentMigrationRejected:CALLER_TRANSACTION_REQUIRED"),
+            (DevelopmentMigrationRejected("unknown password=secret"),
+             "DEVELOPMENT_MIGRATION_HOLD:DevelopmentMigrationRejected"),
+            (RuntimeError("CALLER_TRANSACTION_REQUIRED password=secret"),
+             "DEVELOPMENT_MIGRATION_HOLD:RuntimeError"),
+            (nested,
+             "DEVELOPMENT_MIGRATION_HOLD:DevelopmentMigrationRejected:CALLER_TRANSACTION_REQUIRED"),
+        )
+        for error, expected in cases:
+            with self.subTest(error=type(error).__name__, expected=expected):
+                async def fail():
+                    raise error
+                with patch.object(operator_runner, "_run_from_process_environment", fail), \
+                     self.assertRaises(SystemExit) as caught:
+                    operator_runner.main()
+                self.assertEqual(str(caught.exception), expected)
 
     def test_alembic_exception_rolls_back_and_never_commits(self):
         engine = _Engine()

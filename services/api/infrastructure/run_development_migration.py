@@ -21,7 +21,7 @@ if _SOURCE_ROOT not in sys.path:
 
 from jous_api.config import load_controlled_development_migration_settings
 from jous_api.development_migration_authority import (
-    START_REVISION, TARGET_REVISION, _issue_for_operator_runner,
+    START_REVISION, TARGET_REVISION, DevelopmentMigrationRejected, _issue_for_operator_runner,
     validate_authority,
 )
 from jous_api import migration_transport
@@ -29,6 +29,16 @@ from jous_api import migration_transport
 
 _VERSION_SQL = "SELECT version_num FROM public.alembic_version ORDER BY version_num"
 _OPERATOR_ENTRY_ACTIVE = False
+_SAFE_REJECTION_CODES = frozenset((
+    "DEVELOPMENT_MIGRATION_AUTHORITY_CLOSED",
+    "DEVELOPMENT_MIGRATION_ISSUER_CLOSED",
+    "CONTROLLED_DEVELOPMENT_MIGRATION_REJECTED",
+    "CONTROLLED_DEVELOPMENT_TARGET_REJECTED",
+    "DEVELOPMENT_MIGRATION_ENVIRONMENT_REJECTED",
+    "CONTROLLED_DEVELOPMENT_TRANSPORT_REJECTED",
+    "CALLER_TRANSACTION_REQUIRED",
+    "CALLER_TRANSACTION_OWNERSHIP_LOST",
+))
 _PRICE_TABLES = ("customer_commercial_price_versions", "customer_commercial_price_events")
 _CEPC_COLUMNS = ("customer_price_authority_id", "customer_price_authority_version",
                  "customer_price_authority_digest", "customer_effective_cost_usd")
@@ -976,6 +986,7 @@ def _run_alembic_and_certify(sync_connection, *, authority, config_factory,
     cfg = config_factory()
     cfg.attributes["connection"] = sync_connection
     cfg.attributes["_jous_controlled_development_authority"] = authority
+    cfg.attributes["_jous_controlled_development_operation"] = "upgrade"
     validate_authority(authority, environment="development", command="upgrade",
                        target=TARGET_REVISION, current_revision=START_REVISION)
     upgrade_fn(cfg, TARGET_REVISION)
@@ -1041,7 +1052,11 @@ def main():
         asyncio.run(_run_from_process_environment())
     except Exception as exc:
         # Do not render exception args: driver/Alembic errors can contain DSNs.
-        raise SystemExit(f"DEVELOPMENT_MIGRATION_HOLD:{type(exc).__name__}") from None
+        message = f"DEVELOPMENT_MIGRATION_HOLD:{type(exc).__name__}"
+        if (type(exc) is DevelopmentMigrationRejected and len(exc.args) == 1 and
+                type(exc.args[0]) is str and exc.args[0] in _SAFE_REJECTION_CODES):
+            message += f":{exc.args[0]}"
+        raise SystemExit(message) from None
 
 
 if __name__ == "__main__":
