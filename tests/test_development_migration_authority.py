@@ -728,6 +728,100 @@ class MigrationContinuityTests(unittest.TestCase):
                         [("tasks", None, "postgres", "different_owner", "SELECT", False)]):
             self.assertFalse(operator_runner._owner_acl_continuity_matches(baseline, changed))
 
+    def test_catalog_acl_snapshots_use_null_as_no_explicit_acl(self):
+        runner_source = Path(operator_runner.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("CAST('{}' AS pg_catalog.aclitem[])", runner_source)
+
+        class Result:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def all(self):
+                return self.rows
+
+        class CatalogConnection:
+            def __init__(self):
+                self.queries = []
+
+            def execute(self, statement, params=None):
+                sql = str(statement)
+                self.queries.append(sql)
+                compact_sql = re.sub(r"\s+", "", sql)
+                if "aclexplode(att.attacl)" not in compact_sql or "CAST('{}'" in compact_sql:
+                    raise AssertionError("snapshot must pass nullable ACL directly")
+                # Model catalog columns with no ACL and one explicit ACL.
+                column_acl_fixtures = [("no_acl", None, []), ("id", "explicit", None)]
+                if "a.grantee=c.relowner" in sql:
+                    relation_rows = [("tasks", None, "postgres", "postgres", "SELECT", False)]
+                    explicit_rows = [[], [("tasks", "id", "postgres", "postgres", "UPDATE", False)]]
+                else:
+                    relation_rows = [("tasks", None, "postgres", "PUBLIC", "SELECT", False)]
+                    explicit_rows = [[], [("tasks", "id", "postgres", "unrelated_role", "UPDATE", True)]]
+                # A NULL catalog ACL has no explicit entries; it is never
+                # represented as a PUBLIC or owner privilege.
+                if column_acl_fixtures[0][1] is not None:
+                    raise AssertionError("NULL ACL fixture must have no explicit entries")
+                return Result(relation_rows + [row for fixture, rows in
+                                               zip(column_acl_fixtures, explicit_rows)
+                                               if fixture[1] is not None for row in rows])
+
+        connection = CatalogConnection()
+        actual = operator_runner._catalog_acl_snapshot(connection, {"tasks"})
+        self.assertEqual(actual, [
+            ("tasks", None, "postgres", "PUBLIC", "SELECT", False),
+            ("tasks", "id", "postgres", "unrelated_role", "UPDATE", True),
+        ])
+        self.assertFalse(any(row[1] == "no_acl" for row in actual))
+        self.assertTrue(any("acldefault('r',c.relowner)" in query for query in connection.queries))
+
+        owner_connection = CatalogConnection()
+        owner_rows = operator_runner._catalog_owner_acl_snapshot(owner_connection, {"tasks"})
+        self.assertEqual(owner_rows, [
+            ("tasks", None, "postgres", "postgres", "SELECT", False),
+            ("tasks", "id", "postgres", "postgres", "UPDATE", False),
+        ])
+        self.assertFalse(any(row[1] == "no_acl" for row in owner_rows))
+        self.assertEqual(len(owner_connection.queries), 1)
+
+    def test_nullable_acl_snapshot_rows_remain_fail_closed(self):
+        class Result:
+            def all(self):
+                return [("tasks", "id", "postgres", "jous_runtime", "SELECT", False)]
+
+        class CatalogConnection:
+            def execute(self, statement, params=None):
+                compact_sql = re.sub(r"\s+", "", str(statement))
+                if "aclexplode(att.attacl)" not in compact_sql or "CAST('{}'" in compact_sql:
+                    raise AssertionError("snapshot must pass nullable ACL directly")
+                return Result()
+
+        baseline = operator_runner._catalog_acl_snapshot(CatalogConnection(), {"tasks"})
+        new_acl = operator_runner._chain_new_table_acl_contract()
+        additions = {
+            ("tasks", col, "postgres", "jous_economic_processor", "SELECT", False)
+            for col in ("id", "organization_id", "project_id", "actor_user_id",
+                        "dispatch_claim_id", "dispatch_deadline_at")
+        }
+        additions.update(("route_pricing_versions", "cached_input_price_per_1m", "postgres", role, "SELECT", False)
+                         for role in ("jous_runtime", "jous_economic_processor"))
+        additions.add(("usage_events", "cached_input_tokens", "postgres", "jous_economic_processor", "SELECT", False))
+        additions.update(("route_decisions", col, "postgres", "jous_runtime", privilege, False)
+                         for col in operator_runner._CEPC_COLUMNS for privilege in ("SELECT", "INSERT"))
+        expected = baseline + list(additions | new_acl)
+        self.assertTrue(operator_runner._catalog_acl_continuity_matches(baseline, expected, new_acl))
+        for extra in (("tasks", "id", "postgres", "PUBLIC", "SELECT", False),
+                      ("tasks", "id", "postgres", "unrelated_role", "UPDATE", False),
+                      ("tasks", "id", "postgres", "jous_runtime", "SELECT", True)):
+            self.assertFalse(operator_runner._catalog_acl_continuity_matches(
+                baseline, expected + [extra], new_acl), extra)
+
+        class MalformedExplicitAclConnection:
+            def execute(self, statement, params=None):
+                raise RuntimeError("catalog ACL expansion failed")
+
+        with self.assertRaisesRegex(RuntimeError, "catalog ACL expansion failed"):
+            operator_runner._catalog_acl_snapshot(MalformedExplicitAclConnection(), {"tasks"})
+
     def test_integrated_migration_continuity_snapshots(self):
         grants_before = {"relations": [], "columns": []}
         tasks = ("id", "organization_id", "project_id", "actor_user_id", "dispatch_claim_id", "dispatch_deadline_at")

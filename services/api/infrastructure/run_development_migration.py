@@ -1040,7 +1040,7 @@ def _catalog_acl_snapshot(connection, tables):
         a.privilege_type,a.is_grantable
         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
         JOIN pg_catalog.pg_attribute att ON att.attrelid=c.oid AND att.attnum>0 AND NOT att.attisdropped
-        CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(att.attacl,CAST('{}' AS pg_catalog.aclitem[]))) a
+        CROSS JOIN LATERAL pg_catalog.aclexplode(att.attacl) a
         WHERE n.nspname='public' AND c.relname=ANY(CAST(:tables AS text[])) AND a.grantee<>c.relowner"""),
         {"tables": list(tables)}).all()
     return [tuple(row) for row in rows]
@@ -1062,7 +1062,7 @@ def _catalog_owner_acl_snapshot(connection, tables):
         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
         JOIN pg_catalog.pg_attribute att ON att.attrelid=c.oid AND att.attnum>0 AND NOT att.attisdropped
         CROSS JOIN LATERAL pg_catalog.aclexplode(
-          COALESCE(att.attacl,CAST('{}' AS pg_catalog.aclitem[]))) a
+          att.attacl) a
         WHERE n.nspname='public' AND c.relname=ANY(CAST(:tables AS text[]))
           AND a.grantee=c.relowner"""), {"tables": list(tables)}).all()
     return [tuple(row) for row in rows]
@@ -1262,7 +1262,7 @@ def certify_release(connection, *, baseline, independent=False):
             'customer_commercial_price_events']) AND acl.grantee=0)
         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c
           JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
-          CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(a.attacl,CAST('{}' AS pg_catalog.aclitem[]))) acl
+          CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) acl
           WHERE c.relname=ANY(ARRAY['customer_commercial_price_versions',
             'customer_commercial_price_events']) AND a.attnum>0 AND NOT a.attisdropped
             AND acl.grantee=0)""")
@@ -1378,7 +1378,7 @@ def certify_release(connection, *, baseline, independent=False):
                   (expected.grantor,expected.grantee,expected.privilege_type,expected.is_grantable)))
         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute att
           CROSS JOIN LATERAL pg_catalog.aclexplode(
-            COALESCE(att.attacl,CAST('{}' AS pg_catalog.aclitem[]))) a
+            att.attacl) a
           WHERE att.attrelid=c.oid AND att.attnum>0 AND NOT att.attisdropped
             AND a.grantee=c.relowner))
         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
