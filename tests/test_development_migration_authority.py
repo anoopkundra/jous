@@ -28,7 +28,7 @@ from jous_api.development_migration_authority import (
     DevelopmentMigrationRejected, validate_authority,
 )
 from run_development_migration import (
-    DevelopmentMigrationHold, _definition_map_matches, _economic_acl_matches,
+    DevelopmentMigrationHold, _catalog_contract, _definition_map_matches, _economic_acl_matches,
     _published_contract, _role_snapshot_security_valid, _role_state_matches,
     _runtime_price_grants_match,
     _security_reader_price_access_denied,
@@ -928,6 +928,28 @@ class ExactCommitGateContractTests(unittest.TestCase):
         self.assertEqual(len(contract["functions"]), 3)
         self.assertEqual(len(contract["triggers"]), 4)
 
+    def test_constraint_query_returns_contype_as_text(self):
+        class EmptyResult:
+            @staticmethod
+            def all():
+                return []
+
+        class RecordingConnection:
+            def __init__(self):
+                self.statements = []
+
+            def execute(self, statement, _parameters):
+                self.statements.append(str(statement))
+                return EmptyResult()
+
+        connection = RecordingConnection()
+        _catalog_contract(connection)
+        constraint_query = next(
+            statement for statement in connection.statements
+            if "pg_catalog.pg_constraint" in statement
+        )
+        self.assertRegex(constraint_query, r"pc\.contype\s*::\s*text")
+
     def test_same_name_wrong_definitions_rejected(self):
         expected = {
             "constraint": {"ck_price": "CHECK (digest_length = 32)"},
@@ -979,6 +1001,53 @@ class ExactCommitGateContractTests(unittest.TestCase):
                 altered[category][row_index] = tuple(row)
                 with patch("run_development_migration._catalog_contract", return_value=altered):
                     with self.assertRaises(DevelopmentMigrationHold):
+                        _verify_exact_catalog_contract(None)
+
+    def test_all_constraint_types_accept_canonical_text_codes(self):
+        fixture = self._catalog_fixture()
+        types = {row[3] for row in fixture["constraints"]}
+        self.assertEqual(types, {"c", "f", "p", "u"})
+        self.assertEqual(len(fixture["constraints"]), 22)
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            _verify_exact_catalog_contract(None)
+
+    def test_constraint_type_boundary_rejects_noncanonical_and_wrong_values(self):
+        fixture = self._catalog_fixture()
+        check_index = next(i for i, row in enumerate(fixture["constraints"]) if row[3] == "c")
+        for invalid in (b"x", "x", "check", None, "f", object()):
+            with self.subTest(value=repr(invalid)):
+                altered = dict(fixture)
+                altered["constraints"] = list(fixture["constraints"])
+                row = list(altered["constraints"][check_index])
+                row[3] = invalid
+                altered["constraints"][check_index] = tuple(row)
+                with patch("run_development_migration._catalog_contract", return_value=altered):
+                    with self.assertRaisesRegex(
+                            DevelopmentMigrationHold, "0018_CONSTRAINT_IDENTITY_REJECTED"):
+                        _verify_exact_catalog_contract(None)
+
+    def test_unexpected_constraint_identity_is_rejected(self):
+        fixture = self._catalog_fixture()
+        altered = dict(fixture)
+        altered["constraints"] = list(fixture["constraints"])
+        row = list(altered["constraints"][0])
+        row[1] = "unexpected_constraint"
+        altered["constraints"][0] = tuple(row)
+        with patch("run_development_migration._catalog_contract", return_value=altered):
+            with self.assertRaisesRegex(
+                    DevelopmentMigrationHold, "0018_CONSTRAINT_IDENTITY_REJECTED"):
+                _verify_exact_catalog_contract(None)
+
+    def test_wrong_constraint_table_and_unvalidated_constraint_are_rejected(self):
+        for field, replacement in ((2, "wrong_table"), (5, False)):
+            with self.subTest(field=field):
+                fixture = self._catalog_fixture()
+                row = list(fixture["constraints"][0])
+                row[field] = replacement
+                fixture["constraints"][0] = tuple(row)
+                with patch("run_development_migration._catalog_contract", return_value=fixture):
+                    with self.assertRaisesRegex(
+                            DevelopmentMigrationHold, "0018_CONSTRAINT_IDENTITY_REJECTED"):
                         _verify_exact_catalog_contract(None)
 
     def test_constraint_from_same_named_table_in_other_schema_is_rejected(self):

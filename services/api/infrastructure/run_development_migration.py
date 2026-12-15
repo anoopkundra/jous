@@ -507,7 +507,7 @@ def _catalog_contract(connection):
         ORDER BY c.relname,a.attnum"""),
         {"tables": relevant_tables, "route_columns": list(contract["columns"]["route_decisions"])}).all()
     constraints = connection.execute(text("""SELECT n.nspname, pc.conname, c.relname,
-        pc.contype, pg_catalog.pg_get_constraintdef(pc.oid,true), pc.convalidated
+        pc.contype::text, pg_catalog.pg_get_constraintdef(pc.oid,true), pc.convalidated
         FROM pg_catalog.pg_constraint pc JOIN pg_catalog.pg_class c ON c.oid=pc.conrelid
         JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
         WHERE n.nspname='public' AND pc.conname=ANY(CAST(:names AS text[])) ORDER BY pc.conname"""),
