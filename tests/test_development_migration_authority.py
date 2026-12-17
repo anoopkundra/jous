@@ -890,13 +890,16 @@ class MigrationContinuityTests(unittest.TestCase):
 class ExactCommitGateContractTests(unittest.TestCase):
     def _catalog_fixture(self):
         source = _published_contract()
+        pg17_pairs = operator_runner._PG17_CHECK_DEFINITION_PAIRS
         constraints = []
         for name, definition in source["constraints"].items():
             prefix = next(prefix for prefix, _code in (
                 ("PRIMARY KEY", "p"), ("UNIQUE", "u"), ("FOREIGN KEY", "f"), ("CHECK", "c"))
                 if definition.strip().upper().startswith(prefix))
             code = {"PRIMARY KEY": "p", "UNIQUE": "u", "FOREIGN KEY": "f", "CHECK": "c"}[prefix]
-            constraints.append(("public", name, source["constraint_tables"][name], code, definition, True))
+            catalog_definition = pg17_pairs[name][1] if name in pg17_pairs else definition
+            constraints.append(("public", name, source["constraint_tables"][name], code,
+                                catalog_definition, True))
         indexes = [(name, table, unique, columns, predicate, True, True)
                    for name, (table, columns, unique, predicate) in source["indexes"].items()]
         policies = [(name, table, permissive.upper(), command, list(roles), qual, check)
@@ -949,6 +952,150 @@ class ExactCommitGateContractTests(unittest.TestCase):
             if "pg_catalog.pg_constraint" in statement
         )
         self.assertRegex(constraint_query, r"pc\.contype\s*::\s*text")
+
+    def _pg17_catalog_fixture(self):
+        fixture = self._catalog_fixture()
+        pairs = operator_runner._PG17_CHECK_DEFINITION_PAIRS
+        fixture["constraints"] = [
+            (row[0], row[1], row[2], row[3], pairs[row[1]][1], row[5])
+            if row[1] in pairs else row
+            for row in fixture["constraints"]
+        ]
+        return fixture
+
+    def test_all_nine_pg17_source_catalog_pairs_pass_verifier_boundary(self):
+        fixture = self._pg17_catalog_fixture()
+        source = fixture["source"]["constraints"]
+        pairs = operator_runner._PG17_CHECK_DEFINITION_PAIRS
+        self.assertEqual(len(pairs), 9)
+        for name, (authorized_source, _catalog) in pairs.items():
+            with self.subTest(constraint=name):
+                self.assertEqual(source[name], authorized_source)
+        actual = {row[1]: row[4] for row in fixture["constraints"]}
+        # Frozen FIX9's generic definition comparison rejects the captured
+        # PostgreSQL 17.11 forms; the candidate verifier accepts these exact
+        # name/source/catalog triples.
+        self.assertFalse(_definition_map_matches(actual, source))
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            _verify_exact_catalog_contract(None)
+
+    def test_pg17_check_contract_rejects_source_and_catalog_drift(self):
+        cases = (
+            ("ck_customer_commercial_price_approval", "APPROVED", "REVOKED", "APPROVED", "REVOKED"),
+            ("ck_customer_commercial_price_authority", "JOUS_QUALIFIED", "OTHER_AUTHORITY", "JOUS_QUALIFIED", "OTHER_AUTHORITY"),
+            ("ck_customer_commercial_price_event_kind", "SUPERSEDED_FOR_NEW_SELECTION", "OTHER_EVENT", "SUPERSEDED_FOR_NEW_SELECTION", "OTHER_EVENT"),
+            ("ck_customer_commercial_price_event_shape", "replacement_authority_id IS NULL", "replacement_authority_id IS NOT NULL", "replacement_authority_id IS NULL", "replacement_authority_id IS NOT NULL"),
+            ("ck_customer_commercial_price_event_shape", "replacement_authority_digest IS NOT NULL AND", "replacement_authority_digest IS NOT NULL OR", "replacement_authority_digest IS NOT NULL AND", "replacement_authority_digest IS NOT NULL OR"),
+            ("ck_customer_commercial_price_evidence_type", "CUSTOMER_ACCOUNT_TERMS", "OTHER_EVIDENCE", "CUSTOMER_ACCOUNT_TERMS", "OTHER_EVIDENCE"),
+            ("ck_customer_commercial_price_fee", "customer_request_fee_usd>=0", "customer_request_fee_usd>0", "customer_request_fee_usd >= 0::numeric", "customer_request_fee_usd > 0::numeric"),
+            ("ck_customer_commercial_price_interval", "valid_until>effective_from", "valid_until<effective_from", "valid_until > effective_from", "valid_until < effective_from"),
+            ("ck_customer_commercial_price_rates", "output_rate_per_million>=0", "output_rate_per_million>0", "output_rate_per_million >= 0::numeric", "output_rate_per_million > 0::numeric"),
+            ("ck_route_decisions_customer_price_binding", "customer_effective_cost_usd IS NULL", "customer_effective_cost_usd IS NOT NULL", "customer_effective_cost_usd IS NULL", "customer_effective_cost_usd IS NOT NULL"),
+        )
+        for name, source_old, source_new, catalog_old, catalog_new in cases:
+            with self.subTest(constraint=name, side="source"):
+                fixture = self._pg17_catalog_fixture()
+                original = fixture["source"]["constraints"][name]
+                self.assertIn(source_old, original)
+                fixture["source"]["constraints"][name] = original.replace(source_old, source_new, 1)
+                with patch("run_development_migration._catalog_contract", return_value=fixture):
+                    with self.assertRaisesRegex(
+                            DevelopmentMigrationHold, "0018_CONSTRAINT_DEFINITION_REJECTED"):
+                        _verify_exact_catalog_contract(None)
+            with self.subTest(constraint=name, side="catalog"):
+                fixture = self._pg17_catalog_fixture()
+                rows = list(fixture["constraints"])
+                index = next(i for i, row in enumerate(rows) if row[1] == name)
+                row = list(rows[index])
+                self.assertIn(catalog_old, row[4])
+                row[4] = row[4].replace(catalog_old, catalog_new, 1)
+                rows[index] = tuple(row)
+                fixture["constraints"] = rows
+                with patch("run_development_migration._catalog_contract", return_value=fixture):
+                    with self.assertRaisesRegex(
+                            DevelopmentMigrationHold, "0018_CONSTRAINT_DEFINITION_REJECTED"):
+                        _verify_exact_catalog_contract(None)
+
+    def test_pg17_check_catalog_mutation_matrix_fails_closed(self):
+        mutations = (
+            ("ck_customer_commercial_price_authority", "'JOUS_QUALIFIED'::character varying", "'UNAUTHORIZED'::character varying"),
+            ("ck_customer_commercial_price_event_kind", "'REVOKED'::character varying, 'SUPERSEDED_FOR_NEW_SELECTION'::character varying", "'REVOKED'::character varying"),
+            ("ck_customer_commercial_price_event_kind", "'SUPERSEDED_FOR_NEW_SELECTION'::character varying]::text[]", "'SUPERSEDED_FOR_NEW_SELECTION'::character varying, 'EXTRA_EVENT'::character varying]::text[]"),
+            ("ck_customer_commercial_price_evidence_type", "'CUSTOMER_ACCOUNT_TERMS'::character varying", "'OTHER_EVIDENCE'::character varying"),
+            ("ck_customer_commercial_price_fee", "customer_request_fee_usd >= 0::numeric", "customer_request_fee_usd > 0::numeric"),
+            ("ck_customer_commercial_price_approval", "approved_at <= effective_from", "approved_at < effective_from"),
+            ("ck_customer_commercial_price_event_shape", "replacement_authority_version > authority_version", "replacement_authority_version < authority_version"),
+            ("ck_customer_commercial_price_interval", "isfinite(effective_from)", "jous_security.isfinite(effective_from)"),
+            ("ck_customer_commercial_price_rates", "output_rate_per_million >= 0::numeric", "output_rate_per_million > 0::numeric"),
+            ("ck_route_decisions_customer_price_binding", "customer_price_authority_version > 0", "customer_price_authority_version >= 0"),
+            ("ck_customer_commercial_price_event_shape", "AND replacement_authority_digest IS NOT NULL", "OR replacement_authority_digest IS NOT NULL"),
+            ("ck_customer_commercial_price_event_shape", "effective_boundary IS NOT NULL", "effective_boundary IS NULL"),
+            ("ck_customer_commercial_price_interval", "valid_until > effective_from", "valid_until < effective_from"),
+            ("ck_customer_commercial_price_authority", "'CUSTOMER_AUTHORIZED'::text", "'OTHER_AUTHORITY'::text"),
+            ("ck_customer_commercial_price_event_kind", "'REVOKED'::character varying", "'OTHER_EVENT'::character varying"),
+            ("ck_route_decisions_customer_price_binding", "customer_effective_cost_usd IS NULL OR", "customer_effective_cost_usd IS NOT NULL OR"),
+        )
+        for name, old, new in mutations:
+            with self.subTest(constraint=name, mutation=old):
+                fixture = self._pg17_catalog_fixture()
+                rows = list(fixture["constraints"])
+                index = next(i for i, row in enumerate(rows) if row[1] == name)
+                row = list(rows[index])
+                self.assertIn(old, row[4])
+                row[4] = row[4].replace(old, new, 1)
+                rows[index] = tuple(row)
+                fixture["constraints"] = rows
+                with patch("run_development_migration._catalog_contract", return_value=fixture):
+                    with self.assertRaisesRegex(
+                            DevelopmentMigrationHold, "0018_CONSTRAINT_DEFINITION_REJECTED"):
+                        _verify_exact_catalog_contract(None)
+
+    def test_pg17_check_catalog_variant_cannot_cross_constraint_identity(self):
+        fixture = self._pg17_catalog_fixture()
+        rows = list(fixture["constraints"])
+        first = next(i for i, row in enumerate(rows) if row[1] == "ck_customer_commercial_price_event_kind")
+        second = next(i for i, row in enumerate(rows) if row[1] == "ck_customer_commercial_price_authority")
+        changed = list(rows[second])
+        changed[4] = rows[first][4]
+        rows[second] = tuple(changed)
+        fixture["constraints"] = rows
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            with self.assertRaisesRegex(
+                    DevelopmentMigrationHold, "0018_CONSTRAINT_DEFINITION_REJECTED"):
+                _verify_exact_catalog_contract(None)
+
+    def test_four_unaffected_checks_and_noncheck_definitions_keep_fix9_path(self):
+        fixture = self._catalog_fixture()
+        source = fixture["source"]["constraints"]
+        authorized = set(operator_runner._PG17_CHECK_DEFINITION_PAIRS)
+        check_names = {name for name, definition in source.items()
+                       if definition.lstrip().upper().startswith("CHECK")}
+        self.assertEqual(len(check_names - authorized), 4)
+        self.assertTrue(_definition_map_matches(
+            {name: source[name] for name in check_names - authorized},
+            {name: source[name] for name in check_names - authorized}))
+        counts = {code: sum(row[3] == code for row in fixture["constraints"])
+                  for code in ("f", "p", "u")}
+        self.assertEqual(counts, {"f": 5, "p": 2, "u": 2})
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            _verify_exact_catalog_contract(None)
+
+    def test_fk_pk_and_unique_definition_mutations_still_hold(self):
+        for code, suffix in (("f", " ON DELETE CASCADE"),
+                             ("p", " DEFERRABLE"),
+                             ("u", " DEFERRABLE")):
+            with self.subTest(constraint_type=code):
+                fixture = self._catalog_fixture()
+                rows = list(fixture["constraints"])
+                index = next(i for i, row in enumerate(rows) if row[3] == code)
+                row = list(rows[index])
+                row[4] += suffix
+                rows[index] = tuple(row)
+                fixture["constraints"] = rows
+                with patch("run_development_migration._catalog_contract", return_value=fixture):
+                    with self.assertRaisesRegex(
+                            DevelopmentMigrationHold, "0018_CONSTRAINT_DEFINITION_REJECTED"):
+                        _verify_exact_catalog_contract(None)
 
     def test_same_name_wrong_definitions_rejected(self):
         expected = {

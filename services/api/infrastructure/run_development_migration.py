@@ -312,6 +312,118 @@ def _definition_map_matches(actual, expected):
             {name: _normalize_catalog_sql(definition) for name, definition in expected.items()})
 
 
+# These are exact source/catalog pairs observed for PostgreSQL 17.11 by the
+# A11D1 disposable-cluster reproduction. Keep this contract separate from the
+# generic SQL normalizer: an unrecorded source or catalog form must HOLD.
+_PG17_CHECK_DEFINITION_PAIRS = {
+    "ck_customer_commercial_price_approval": (
+        "CHECK(approval_status='APPROVED' AND\n"
+        "        pg_catalog.isfinite(approved_at) AND pg_catalog.isfinite(created_at) AND\n"
+        "        approved_at<=effective_from AND created_at>=approved_at)",
+        "CHECK (approval_status::text = 'APPROVED'::text AND isfinite(approved_at) AND "
+        "isfinite(created_at) AND approved_at <= effective_from AND created_at >= approved_at)",
+    ),
+    "ck_customer_commercial_price_authority": (
+        "CHECK(supply_authority IN ('CUSTOMER_AUTHORIZED','JOUS_QUALIFIED') AND\n"
+        "        ((supply_authority='CUSTOMER_AUTHORIZED' AND authority_kind='CUSTOMER_PROVIDER_TERMS') OR\n"
+        "         (supply_authority='JOUS_QUALIFIED' AND authority_kind='JOUS_CUSTOMER_OFFER')))",
+        "CHECK ((supply_authority::text = ANY (ARRAY['CUSTOMER_AUTHORIZED'::character varying, "
+        "'JOUS_QUALIFIED'::character varying]::text[])) AND (supply_authority::text = "
+        "'CUSTOMER_AUTHORIZED'::text AND authority_kind::text = 'CUSTOMER_PROVIDER_TERMS'::text "
+        "OR supply_authority::text = 'JOUS_QUALIFIED'::text AND authority_kind::text = "
+        "'JOUS_CUSTOMER_OFFER'::text))",
+    ),
+    "ck_customer_commercial_price_event_kind": (
+        "CHECK(event_kind IN ('REVOKED','SUPERSEDED_FOR_NEW_SELECTION'))",
+        "CHECK (event_kind::text = ANY (ARRAY['REVOKED'::character varying, "
+        "'SUPERSEDED_FOR_NEW_SELECTION'::character varying]::text[]))",
+    ),
+    "ck_customer_commercial_price_event_shape": (
+        "CHECK(\n"
+        "        (event_kind='REVOKED' AND replacement_authority_id IS NULL AND "
+        "replacement_authority_version IS NULL AND\n"
+        "         replacement_authority_digest IS NULL AND effective_boundary IS NULL AND "
+        "dispatch_honor_until IS NULL) OR\n"
+        "        (event_kind='SUPERSEDED_FOR_NEW_SELECTION' AND replacement_authority_id IS NOT NULL AND\n"
+        "         replacement_authority_version IS NOT NULL AND "
+        "replacement_authority_version>authority_version AND\n"
+        "         replacement_authority_digest IS NOT NULL AND\n"
+        "         effective_boundary IS NOT NULL AND dispatch_honor_until IS NOT NULL AND\n"
+        "         dispatch_honor_until>=effective_boundary AND occurred_at<=effective_boundary))",
+        "CHECK (event_kind::text = 'REVOKED'::text AND replacement_authority_id IS NULL AND "
+        "replacement_authority_version IS NULL AND replacement_authority_digest IS NULL AND "
+        "effective_boundary IS NULL AND dispatch_honor_until IS NULL OR "
+        "event_kind::text = 'SUPERSEDED_FOR_NEW_SELECTION'::text AND "
+        "replacement_authority_id IS NOT NULL AND replacement_authority_version IS NOT NULL AND "
+        "replacement_authority_version > authority_version AND replacement_authority_digest IS NOT NULL "
+        "AND effective_boundary IS NOT NULL AND dispatch_honor_until IS NOT NULL AND "
+        "dispatch_honor_until >= effective_boundary AND occurred_at <= effective_boundary)",
+    ),
+    "ck_customer_commercial_price_evidence_type": (
+        "CHECK(\n"
+        "        (authority_kind='CUSTOMER_PROVIDER_TERMS' AND evidence_type IN\n"
+        "          ('CUSTOMER_ACCOUNT_TERMS','CUSTOMER_CONTRACT_SCHEDULE',"
+        "'VERIFIED_PUBLIC_PRICE_APPLICABILITY')) OR\n"
+        "        (authority_kind='JOUS_CUSTOMER_OFFER' AND evidence_type='JOUS_APPROVED_OFFER'))",
+        "CHECK (authority_kind::text = 'CUSTOMER_PROVIDER_TERMS'::text AND "
+        "(evidence_type::text = ANY (ARRAY['CUSTOMER_ACCOUNT_TERMS'::character varying, "
+        "'CUSTOMER_CONTRACT_SCHEDULE'::character varying, "
+        "'VERIFIED_PUBLIC_PRICE_APPLICABILITY'::character varying]::text[])) OR "
+        "authority_kind::text = 'JOUS_CUSTOMER_OFFER'::text AND "
+        "evidence_type::text = 'JOUS_APPROVED_OFFER'::text)",
+    ),
+    "ck_customer_commercial_price_fee": (
+        "CHECK((request_fee_applicable AND customer_request_fee_usd IS NOT NULL AND\n"
+        "        customer_request_fee_usd>=0 AND fee_basis_verified) OR "
+        "(NOT request_fee_applicable AND customer_request_fee_usd IS NULL))",
+        "CHECK (request_fee_applicable AND customer_request_fee_usd IS NOT NULL AND "
+        "customer_request_fee_usd >= 0::numeric AND fee_basis_verified OR "
+        "NOT request_fee_applicable AND customer_request_fee_usd IS NULL)",
+    ),
+    "ck_customer_commercial_price_interval": (
+        "CHECK(pg_catalog.isfinite(effective_from) AND\n"
+        "        (valid_until IS NULL OR (pg_catalog.isfinite(valid_until) AND "
+        "valid_until>effective_from)))",
+        "CHECK (isfinite(effective_from) AND (valid_until IS NULL OR isfinite(valid_until) "
+        "AND valid_until > effective_from))",
+    ),
+    "ck_customer_commercial_price_rates": (
+        "CHECK(input_rate_per_million>=0 AND output_rate_per_million>=0 AND\n"
+        "        (cached_input_rate_per_million IS NULL OR cached_input_rate_per_million>=0))",
+        "CHECK (input_rate_per_million >= 0::numeric AND output_rate_per_million >= 0::numeric "
+        "AND (cached_input_rate_per_million IS NULL OR cached_input_rate_per_million >= 0::numeric))",
+    ),
+    "ck_route_decisions_customer_price_binding": (
+        "CHECK ((customer_price_authority_id IS NULL AND customer_price_authority_version IS NULL "
+        "AND customer_price_authority_digest IS NULL AND customer_effective_cost_usd IS NULL) OR "
+        "(customer_price_authority_id IS NOT NULL AND customer_price_authority_version IS NOT NULL "
+        "AND customer_price_authority_version>0 AND customer_price_authority_digest IS NOT NULL "
+        "AND octet_length(customer_price_authority_digest)=32 AND "
+        "customer_effective_cost_usd IS NOT NULL AND customer_effective_cost_usd>=0))",
+        "CHECK (customer_price_authority_id IS NULL AND customer_price_authority_version IS NULL "
+        "AND customer_price_authority_digest IS NULL AND customer_effective_cost_usd IS NULL OR "
+        "customer_price_authority_id IS NOT NULL AND customer_price_authority_version IS NOT NULL "
+        "AND customer_price_authority_version > 0 AND customer_price_authority_digest IS NOT NULL "
+        "AND octet_length(customer_price_authority_digest) = 32 AND "
+        "customer_effective_cost_usd IS NOT NULL AND customer_effective_cost_usd >= 0::numeric)",
+    ),
+}
+
+
+def _constraint_definition_map_matches(actual, expected):
+    """Match the nine frozen source/catalog pairs and retain FIX9 elsewhere."""
+    if set(actual) != set(expected):
+        return False
+    for name, (authorized_source, authorized_catalog) in _PG17_CHECK_DEFINITION_PAIRS.items():
+        if name in expected and (expected[name] != authorized_source or actual[name] != authorized_catalog):
+            return False
+    unaffected = set(expected) - set(_PG17_CHECK_DEFINITION_PAIRS)
+    return _definition_map_matches(
+        {name: actual[name] for name in unaffected},
+        {name: expected[name] for name in unaffected},
+    )
+
+
 def _economic_acl_matches(select_columns, relation_privileges=(), other_column_privileges=()):
     return (set(select_columns) == _ECONOMIC_PROCESSOR_SELECT and
             not relation_privileges and not other_column_privileges)
@@ -583,7 +695,7 @@ def _verify_exact_catalog_contract(connection):
                            if source["constraints"][row[1]].strip().upper().startswith(prefix)), None)
            for row in actual["constraints"]):
         raise DevelopmentMigrationHold("0018_CONSTRAINT_IDENTITY_REJECTED")
-    if not _definition_map_matches(
+    if not _constraint_definition_map_matches(
             {row[1]: row[4] for row in actual["constraints"]}, source["constraints"]):
         raise DevelopmentMigrationHold("0018_CONSTRAINT_DEFINITION_REJECTED")
     if set(row[0] for row in actual["indexes"]) != set(source["indexes"]):
