@@ -424,6 +424,32 @@ def _constraint_definition_map_matches(actual, expected):
     )
 
 
+# Exact partial-index predicate pairs captured from pg_get_expr on PostgreSQL
+# 17.11 by the FIX11-R1 disposable-cluster reproduction. These are deliberately
+# bound to the parser's exact source predicate and the index's exact catalog
+# rendering; no generic predicate normalization is added.
+_PG17_PARTIAL_INDEX_PREDICATE_PAIRS = {
+    "uq_customer_price_single_revocation": (
+        "event_kind='REVOKED'",
+        "((event_kind)::text = 'REVOKED'::text)",
+    ),
+    "uq_customer_price_single_supersession": (
+        "event_kind='SUPERSEDED_FOR_NEW_SELECTION'",
+        "((event_kind)::text = 'SUPERSEDED_FOR_NEW_SELECTION'::text)",
+    ),
+}
+
+
+def _index_predicate_matches(name, actual_catalog_predicate, expected_source_predicate):
+    """Keep the two observed PG17 partial-index renderings finite and bound."""
+    authorized = _PG17_PARTIAL_INDEX_PREDICATE_PAIRS.get(name)
+    if authorized is not None:
+        expected_source, authorized_catalog = authorized
+        return (expected_source_predicate == expected_source and
+                actual_catalog_predicate == authorized_catalog)
+    return _normalize_catalog_sql(actual_catalog_predicate) == expected_source_predicate
+
+
 def _economic_acl_matches(select_columns, relation_privileges=(), other_column_privileges=()):
     return (set(select_columns) == _ECONOMIC_PROCESSOR_SELECT and
             not relation_privileges and not other_column_privileges)
@@ -702,8 +728,9 @@ def _verify_exact_catalog_contract(connection):
         raise DevelopmentMigrationHold("0018_INDEX_IDENTITY_REJECTED")
     for row in actual["indexes"]:
         expected = source["indexes"][row[0]]
-        if (row[1], tuple(row[3]), bool(row[2]), _normalize_catalog_sql(row[4]), bool(row[5]), bool(row[6])) != (
-                expected[0], expected[1], expected[2], expected[3], True, True):
+        if ((row[1], tuple(row[3]), bool(row[2]), bool(row[5]), bool(row[6])) !=
+                (expected[0], expected[1], expected[2], True, True) or
+                not _index_predicate_matches(row[0], row[4], expected[3])):
             raise DevelopmentMigrationHold("0018_INDEX_DEFINITION_REJECTED")
     if set(row[0] for row in actual["policies"]) != set(source["policies"]):
         raise DevelopmentMigrationHold("0018_POLICY_IDENTITY_REJECTED")

@@ -900,7 +900,10 @@ class ExactCommitGateContractTests(unittest.TestCase):
             catalog_definition = pg17_pairs[name][1] if name in pg17_pairs else definition
             constraints.append(("public", name, source["constraint_tables"][name], code,
                                 catalog_definition, True))
-        indexes = [(name, table, unique, columns, predicate, True, True)
+        pg17_index_pairs = operator_runner._PG17_PARTIAL_INDEX_PREDICATE_PAIRS
+        indexes = [(name, table, unique, columns,
+                    pg17_index_pairs[name][1] if name in pg17_index_pairs else predicate,
+                    True, True)
                    for name, (table, columns, unique, predicate) in source["indexes"].items()]
         policies = [(name, table, permissive.upper(), command, list(roles), qual, check)
                     for name, (table, permissive, command, roles, qual, check) in source["policies"].items()]
@@ -962,6 +965,118 @@ class ExactCommitGateContractTests(unittest.TestCase):
             for row in fixture["constraints"]
         ]
         return fixture
+
+    def test_pg17_partial_index_source_catalog_pairs_pass_verifier_boundary(self):
+        fixture = self._catalog_fixture()
+        pairs = operator_runner._PG17_PARTIAL_INDEX_PREDICATE_PAIRS
+        self.assertEqual(set(pairs), {
+            "uq_customer_price_single_revocation",
+            "uq_customer_price_single_supersession",
+        })
+        self.assertEqual(len(pairs), 2)
+        for name, (source_predicate, catalog_predicate) in pairs.items():
+            with self.subTest(index=name):
+                self.assertEqual(fixture["source"]["indexes"][name][3], source_predicate)
+                row = next(row for row in fixture["indexes"] if row[0] == name)
+                self.assertEqual(row[4], catalog_predicate)
+                # The FIX10 predicate comparison rejects these exact observed
+                # PostgreSQL renderings; FIX11 accepts only the bound pair.
+                self.assertNotEqual(
+                    operator_runner._normalize_catalog_sql(row[4]), source_predicate)
+                with patch("run_development_migration._catalog_contract", return_value=fixture), \
+                     patch("run_development_migration._index_predicate_matches",
+                           side_effect=lambda _name, catalog, expected:
+                           operator_runner._normalize_catalog_sql(catalog) == expected):
+                    with self.assertRaisesRegex(
+                            DevelopmentMigrationHold, "0018_INDEX_DEFINITION_REJECTED"):
+                        _verify_exact_catalog_contract(None)
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            _verify_exact_catalog_contract(None)
+
+    def test_pg17_partial_index_source_drift_holds(self):
+        replacements = (
+            ("REVOKED", "SUPERSEDED_FOR_NEW_SELECTION"),
+            ("SUPERSEDED_FOR_NEW_SELECTION", "REVOKED"),
+            ("event_kind", "other_column"),
+            ("=", "<>"),
+            ("event_kind='REVOKED'", "event_kind='REVOKED' AND true"),
+            ("event_kind='SUPERSEDED_FOR_NEW_SELECTION'", "true"),
+        )
+        for name in operator_runner._PG17_PARTIAL_INDEX_PREDICATE_PAIRS:
+            for old, new in replacements:
+                with self.subTest(index=name, mutation=(old, new)):
+                    fixture = self._catalog_fixture()
+                    table, columns, unique, predicate = fixture["source"]["indexes"][name]
+                    if old not in predicate:
+                        continue
+                    fixture["source"]["indexes"][name] = (
+                        table, columns, unique, predicate.replace(old, new, 1))
+                    with patch("run_development_migration._catalog_contract", return_value=fixture):
+                        with self.assertRaisesRegex(
+                                DevelopmentMigrationHold, "0018_INDEX_DEFINITION_REJECTED"):
+                            _verify_exact_catalog_contract(None)
+
+    def test_pg17_partial_index_catalog_drift_and_cross_index_substitution_hold(self):
+        def variants(catalog):
+            old_literal = "'REVOKED'" if "'REVOKED'" in catalog else "'SUPERSEDED_FOR_NEW_SELECTION'"
+            return (
+                catalog.replace(old_literal, "'OTHER'", 1),
+                catalog.replace("event_kind", "other_column", 1),
+                catalog.replace(" = ", " <> ", 1),
+                catalog + " AND true",
+                catalog + " OR true",
+                catalog + " IS NULL",
+                catalog.replace("::text", "::varchar", 1),
+                "true",
+                None,
+            )
+        for name in operator_runner._PG17_PARTIAL_INDEX_PREDICATE_PAIRS:
+            for mutated in variants(
+                    operator_runner._PG17_PARTIAL_INDEX_PREDICATE_PAIRS[name][1]):
+                with self.subTest(index=name, mutation=mutated):
+                    fixture = self._catalog_fixture()
+                    rows = list(fixture["indexes"])
+                    index = next(i for i, row in enumerate(rows) if row[0] == name)
+                    row = list(rows[index])
+                    row[4] = mutated
+                    rows[index] = tuple(row)
+                    fixture["indexes"] = rows
+                    with patch("run_development_migration._catalog_contract", return_value=fixture):
+                        with self.assertRaisesRegex(
+                                DevelopmentMigrationHold, "0018_INDEX_DEFINITION_REJECTED"):
+                            _verify_exact_catalog_contract(None)
+
+        fixture = self._catalog_fixture()
+        rows = list(fixture["indexes"])
+        revocation = next(i for i, row in enumerate(rows)
+                          if row[0] == "uq_customer_price_single_revocation")
+        supersession = next(i for i, row in enumerate(rows)
+                            if row[0] == "uq_customer_price_single_supersession")
+        left, right = list(rows[revocation]), list(rows[supersession])
+        left[4], right[4] = right[4], left[4]
+        rows[revocation], rows[supersession] = tuple(left), tuple(right)
+        fixture["indexes"] = rows
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            with self.assertRaisesRegex(
+                    DevelopmentMigrationHold, "0018_INDEX_DEFINITION_REJECTED"):
+                _verify_exact_catalog_contract(None)
+
+    def test_pg17_partial_index_identity_structure_and_readiness_still_hold(self):
+        for field, value in ((1, "wrong_table"), (3, ["authority_version", "authority_id"]),
+                             (2, False), (5, False), (6, False)):
+            for name in operator_runner._PG17_PARTIAL_INDEX_PREDICATE_PAIRS:
+                with self.subTest(index=name, field=field):
+                    fixture = self._catalog_fixture()
+                    rows = list(fixture["indexes"])
+                    index = next(i for i, row in enumerate(rows) if row[0] == name)
+                    row = list(rows[index])
+                    row[field] = value
+                    rows[index] = tuple(row)
+                    fixture["indexes"] = rows
+                    with patch("run_development_migration._catalog_contract", return_value=fixture):
+                        with self.assertRaisesRegex(
+                                DevelopmentMigrationHold, "0018_INDEX_DEFINITION_REJECTED"):
+                            _verify_exact_catalog_contract(None)
 
     def test_all_nine_pg17_source_catalog_pairs_pass_verifier_boundary(self):
         fixture = self._pg17_catalog_fixture()
