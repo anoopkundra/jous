@@ -2,6 +2,7 @@
 import asyncio
 import ast
 from contextlib import nullcontext
+import hashlib
 import importlib.util
 import json
 import os
@@ -907,6 +908,18 @@ class ExactCommitGateContractTests(unittest.TestCase):
                    for name, (table, columns, unique, predicate) in source["indexes"].items()]
         policies = [(name, table, permissive.upper(), command, list(roles), qual, check)
                     for name, (table, permissive, command, roles, qual, check) in source["policies"].items()]
+        policy_structures = {}
+        for name, (table, permissive, command_name, roles) in operator_runner._PG17_POLICY_METADATA.items():
+            policy_structures[name] = {
+                "policy_oid": 9001 if name.endswith("events_select") else 9002,
+                "relation_oid": 9101 if name.endswith("events_select") else 9102,
+                "schema": "public", "table": table, "relkind": "r", "command": "r",
+                "permissive": True, "roles": roles, "with_check": None,
+                "tree_sha256": operator_runner._PG17_POLICY_TREE_SHA256[name],
+                "dependencies": operator_runner._PG17_POLICY_DEPENDENCY_IDENTITIES[name],
+                "dependency_contract_valid": True,
+                "server_version_num": 170011,
+            }
         functions = [(name, "", returns, "plpgsql", False, "postgres", ["search_path=pg_catalog"],
                       body, True) for name, (returns, body) in source["functions"].items()]
         triggers = []
@@ -918,7 +931,8 @@ class ExactCommitGateContractTests(unittest.TestCase):
                    for table, specs in source["columns"].items()
                    for name, (sql_type, not_null, default) in specs.items()]
         return {"source": source, "columns": columns, "constraints": constraints,
-                "indexes": indexes, "policies": policies, "functions": functions,
+                "indexes": indexes, "policies": policies, "policy_structures": policy_structures,
+                "functions": functions,
                 "triggers": triggers, "rls": [("customer_commercial_price_events", True, True),
                                                 ("customer_commercial_price_versions", True, True)]}
 
@@ -933,6 +947,388 @@ class ExactCommitGateContractTests(unittest.TestCase):
         self.assertEqual(len(contract["policies"]), 2)
         self.assertEqual(len(contract["functions"]), 3)
         self.assertEqual(len(contract["triggers"]), 4)
+
+    def test_pg17_policy_using_source_catalog_pairs_pass_verifier_boundary(self):
+        fixture = self._catalog_fixture()
+        source_contract = operator_runner._PG17_POLICY_SOURCE_SHA256
+        self.assertEqual(set(source_contract), {
+            "jous_customer_price_events_select", "jous_customer_price_select",
+        })
+        self.assertEqual(len(source_contract), 2)
+        self.assertEqual(len(operator_runner._PG17_POLICY_TREE_SHA256), 2)
+        raw_sources = operator_runner._policy_source_expressions()
+        for name, source_digest in source_contract.items():
+            with self.subTest(policy=name):
+                expected = fixture["source"]["policies"][name]
+                row = next(row for row in fixture["policies"] if row[0] == name)
+                self.assertEqual(expected[:4], operator_runner._PG17_POLICY_METADATA[name])
+                self.assertEqual(expected[4], operator_runner._normalize_catalog_sql(raw_sources[name][4]))
+                self.assertEqual(hashlib.sha256(raw_sources[name][4].encode()).hexdigest(), source_digest)
+                self.assertIsNone(expected[5])
+                self.assertIsNone(row[6])
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            _verify_exact_catalog_contract(None)
+        # Rendered qual text is not an acceptance input: both search_path forms
+        # may vary while the stored structure and exact source remain fixed.
+        for row_index, row in enumerate(fixture["policies"]):
+            changed = list(row)
+            changed[5] = "context-dependent unqualified or public-qualified rendering"
+            fixture["policies"][row_index] = tuple(changed)
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            _verify_exact_catalog_contract(None)
+
+    def test_pg17_policy_source_drift_holds_with_catalog_fixed(self):
+        mutations = {
+            "jous_customer_price_events_select": (
+                ("'jous.organization_id'", "'jous.project_id'"),
+                ("=36", "=35"),
+                ("'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'",
+                 "'^[0-9a-f]{8}$'"),
+                ("::uuid", "::text"),
+                ("elsenull", "elsetrue"),
+                ("customer_commercial_price_versions", "other_versions"),
+                ("v.authority_id=customer_commercial_price_events.authority_id",
+                 "v.authority_id<>customer_commercial_price_events.authority_id"),
+                ("andv.authority_version", "orv.authority_version"),
+            ),
+            "jous_customer_price_select": (
+                ("'jous.organization_id'", "'jous.project_id'"),
+                ("=36", "=35"),
+                ("'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'",
+                 "'^[0-9a-f]{8}$'"),
+                ("::uuid", "::text"),
+                ("elsenull", "elsetrue"),
+                ("'APPROVED'", "'REVOKED'"),
+                ("approval_status='APPROVED'and", ""),
+                ("andorganization_id=", "ororganization_id="),
+            ),
+        }
+        for name, replacements in mutations.items():
+            for old, new in replacements:
+                with self.subTest(policy=name, mutation=old):
+                    fixture = self._catalog_fixture()
+                    expected = list(fixture["source"]["policies"][name])
+                    self.assertIn(old, expected[4])
+                    expected[4] = expected[4].replace(old, new, 1)
+                    fixture["source"]["policies"][name] = tuple(expected)
+                    with patch("run_development_migration._catalog_contract", return_value=fixture):
+                        with self.assertRaisesRegex(
+                                DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+                            _verify_exact_catalog_contract(None)
+
+        statements = list(operator_runner._migration_statements())
+        index = next(i for i, statement in enumerate(statements)
+                     if statement.startswith("CREATE POLICY jous_customer_price_events_select"))
+        statements[index] = statements[index].replace("'jous.organization_id'", "'jous.project_id'", 1)
+        fixture = self._catalog_fixture()
+        with patch("run_development_migration._migration_statements", return_value=statements), \
+             patch("run_development_migration._catalog_contract", return_value=fixture):
+            with self.assertRaisesRegex(
+                    DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+                _verify_exact_catalog_contract(None)
+
+    def test_pg17_policy_catalog_drift_and_unknown_forms_hold(self):
+        for name in operator_runner._PG17_POLICY_TREE_SHA256:
+            for field, value in (("tree_sha256", "0" * 64),
+                                 ("dependency_contract_valid", False),
+                                 ("server_version_num", 160000)):
+                with self.subTest(policy=name, field=field):
+                    fixture = self._catalog_fixture()
+                    fixture["policy_structures"][name][field] = value
+                    with patch("run_development_migration._catalog_contract", return_value=fixture):
+                        with self.assertRaisesRegex(
+                                DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+                            _verify_exact_catalog_contract(None)
+
+    def test_pg17_policy_structural_metadata_and_dependency_sets_are_exact(self):
+        mutations = (
+            ("schema", "evil"), ("table", "other_table"), ("relkind", "v"),
+            ("command", "a"), ("permissive", False), ("roles", ()),
+            ("with_check", "true"), ("dependency_contract_valid", False),
+            ("server_version_num", 160000),
+        )
+        for name in operator_runner._PG17_POLICY_TREE_SHA256:
+            for field, value in mutations:
+                with self.subTest(policy=name, field=field):
+                    fixture = self._catalog_fixture()
+                    fixture["policy_structures"][name][field] = value
+                    with patch("run_development_migration._catalog_contract", return_value=fixture):
+                        with self.assertRaisesRegex(
+                                DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+                            _verify_exact_catalog_contract(None)
+            fixture = self._catalog_fixture()
+            structure = fixture["policy_structures"][name]
+            structure["dependencies"] = frozenset(
+                set(structure["dependencies"]) |
+                {("evil", "customer_commercial_price_versions", "authority_id", "uuid")})
+            with patch("run_development_migration._catalog_contract", return_value=fixture):
+                with self.assertRaisesRegex(
+                        DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+                    _verify_exact_catalog_contract(None)
+
+    def test_pg17_policy_tree_unknown_catalog_identity_fails_closed(self):
+        class EmptyResult:
+            @staticmethod
+            def all():
+                return []
+
+        class EmptyConnection:
+            @staticmethod
+            def execute(_statement, _parameters):
+                return EmptyResult()
+
+        with self.assertRaisesRegex(
+                DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+            operator_runner._policy_tree_fingerprint(
+                EmptyConnection(), "{CONST :consttype 999999 :constvalue <>}")
+
+        for field, node in (("function", "{FUNCEXPR :funcid 999999}"),
+                            ("operator", "{OPEXPR :opno 999999}")):
+            with self.subTest(catalog_identity=field):
+                with self.assertRaisesRegex(
+                        DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+                    operator_runner._policy_tree_fingerprint(EmptyConnection(), node)
+
+    def test_pg17_policy_tree_oid_normalization_uses_resolved_identities(self):
+        class Result:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def all(self):
+                return self.rows
+
+        class IdentityConnection:
+            def __init__(self, function_oid, operator_oid, collation_oid, operator_name="~"):
+                self.function_oid = function_oid
+                self.operator_oid = operator_oid
+                self.collation_oid = collation_oid
+                self.operator_name = operator_name
+
+            def execute(self, statement, _parameters):
+                sql = str(statement)
+                if "pg_catalog.pg_proc" in sql:
+                    return Result([(self.function_oid, "pg_catalog", "current_setting",
+                                    "text, boolean", "text", "s", True, False)])
+                if "pg_catalog.pg_operator" in sql:
+                    return Result([(self.operator_oid, "pg_catalog", self.operator_name,
+                                    "text", "text", "boolean")])
+                if "pg_catalog.pg_type" in sql:
+                    return Result([(16, "pg_catalog", "bool", "b")])
+                if "pg_catalog.pg_collation" in sql:
+                    return Result([(self.collation_oid, "pg_catalog", "default", -1)])
+                return Result([])
+
+        tree_a = "{OPEXPR :opno 100 :opfuncid 200 :opresulttype 16 :opcollid 0 :inputcollid 300}"
+        tree_b = "{OPEXPR :opno 110 :opfuncid 210 :opresulttype 16 :opcollid 0 :inputcollid 310}"
+        fingerprint_a = operator_runner._policy_tree_fingerprint(
+            IdentityConnection(200, 100, 300), tree_a)
+        fingerprint_b = operator_runner._policy_tree_fingerprint(
+            IdentityConnection(210, 110, 310), tree_b)
+        self.assertEqual(fingerprint_a, fingerprint_b)
+        changed = operator_runner._policy_tree_fingerprint(
+            IdentityConnection(210, 110, 310, operator_name="="), tree_b)
+        self.assertNotEqual(fingerprint_a, changed)
+
+    def test_pg17_policy_constants_normalize_by_semantic_value_across_endianness(self):
+        def constant(type_name, length, byval, is_null, value):
+            return (f"{{CONST :consttype <type:{type_name}> :consttypmod -1 "
+                    ":constcollid <collation:pg_catalog.default#encoding=-1> "
+                    f":constlen {length} :constbyval {str(byval).lower()} "
+                    f":constisnull {str(is_null).lower()} :location -1 :constvalue {value}}}")
+
+        def tree(order):
+            int36 = [36, 0, 0, 0, 0, 0, 0, 0] if order == "little" else [0, 0, 0, 36, 0, 0, 0, 0]
+            int1 = [1, 0, 0, 0, 0, 0, 0, 0] if order == "little" else [0, 0, 0, 1, 0, 0, 0, 0]
+            head = [24, 0, 0, 0] if order == "little" else [0, 0, 0, 24]
+            text_bytes = head + [65, 66]
+            return " ".join((
+                constant("pg_catalog.int4#kind=b", 4, True, False,
+                         "4 [ " + " ".join(map(str, int36)) + " ]"),
+                constant("pg_catalog.int4#kind=b", 4, True, False,
+                         "4 [ " + " ".join(map(str, int1)) + " ]"),
+                constant("pg_catalog.bool#kind=b", 1, True, False,
+                         "1 [ 1 0 0 0 0 0 0 0 ]"),
+                constant("pg_catalog.text#kind=b", -1, False, False,
+                         "6 [ " + " ".join(map(str, text_bytes)) + " ]"),
+                constant("pg_catalog.uuid#kind=b", 16, False, True, "<>"),
+            ))
+
+        little = operator_runner._normalize_policy_constant_values(tree("little"))
+        big = operator_runner._normalize_policy_constant_values(tree("big"))
+        self.assertEqual(little, big)
+        self.assertIn("semanticvalue 36", little)
+        self.assertIn("semanticvalue UTF8_HEX:4142", little)
+        self.assertIn("semanticvalue NULL", little)
+
+    def test_pg17_policy_structural_catalog_missing_relation_fails_closed(self):
+        class Result:
+            def __init__(self, rows=(), scalar=None):
+                self.rows = rows
+                self.scalar = scalar
+
+            def all(self):
+                return self.rows
+
+            def scalar_one(self):
+                return self.scalar
+
+        class MissingRelationConnection:
+            @staticmethod
+            def execute(statement, _parameters=None):
+                sql = str(statement)
+                if "server_version_num" in sql:
+                    return Result(scalar=170011)
+                if "FROM pg_catalog.pg_policy" in sql and "pg_catalog.pg_depend" not in sql:
+                    return Result([
+                        (1, "jous_customer_price_events_select", 11, "r", True,
+                         ["jous_runtime"], "{}", None, "public", "customer_commercial_price_events", "r"),
+                        (2, "jous_customer_price_select", 12, "r", True,
+                         ["jous_runtime"], "{}", None, "public", "customer_commercial_price_versions", "r"),
+                    ])
+                return Result([])
+
+        with self.assertRaisesRegex(
+                DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+            operator_runner._policy_structural_catalog(MissingRelationConnection())
+
+    def test_pg17_policy_structural_catalog_duplicate_relation_and_missing_column_hold(self):
+        class Result:
+            def __init__(self, rows=(), scalar=None):
+                self.rows = rows
+                self.scalar = scalar
+
+            def all(self):
+                return self.rows
+
+            def scalar_one(self):
+                return self.scalar
+
+        class LookupConnection:
+            def __init__(self, duplicate=False):
+                self.duplicate = duplicate
+
+            def execute(self, statement, parameters=None):
+                sql = str(statement)
+                if "server_version_num" in sql:
+                    return Result(scalar=170011)
+                if "FROM pg_catalog.pg_policy p JOIN pg_catalog.pg_class c ON c.oid=p.polrelid" in sql:
+                    return Result([
+                        (1, "jous_customer_price_events_select", 11, "r", True,
+                         ["jous_runtime"], "{}", None, "public", "customer_commercial_price_events", "r"),
+                        (2, "jous_customer_price_select", 12, "r", True,
+                         ["jous_runtime"], "{}", None, "public", "customer_commercial_price_versions", "r"),
+                    ])
+                if "pg_catalog.pg_depend" in sql:
+                    return Result([])
+                if "WHERE n.nspname='public' AND c.relname=:table" in sql:
+                    table = parameters["table"]
+                    oid = 11 if table == "customer_commercial_price_events" else 12
+                    found = [(oid, "r")]
+                    return Result(found + ([(oid + 100, "r")] if self.duplicate else []))
+                if "SELECT a.attnum" in sql:
+                    return Result([])
+                return Result([])
+
+        with self.assertRaisesRegex(
+                DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+            operator_runner._policy_structural_catalog(LookupConnection(duplicate=True))
+        with self.assertRaisesRegex(
+                DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+            operator_runner._policy_structural_catalog(LookupConnection())
+
+    def test_pg17_policy_text_rendering_is_not_authority_but_structural_mutations_hold(self):
+        fixture = self._catalog_fixture()
+        for name in operator_runner._PG17_POLICY_TREE_SHA256:
+            index = next(i for i, row in enumerate(fixture["policies"]) if row[0] == name)
+            row = list(fixture["policies"][index])
+            row[5] = "(entirely different rendered text)"
+            fixture["policies"][index] = tuple(row)
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            _verify_exact_catalog_contract(None)
+        fixture["policy_structures"]["jous_customer_price_events_select"]["tree_sha256"] = "f" * 64
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            with self.assertRaisesRegex(
+                    DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+                _verify_exact_catalog_contract(None)
+
+    def test_pg17_policy_pairs_reject_cross_substitution_and_with_check(self):
+        fixture = self._catalog_fixture()
+        rows = list(fixture["policies"])
+        index = next(i for i, row in enumerate(rows)
+                     if row[0] == "jous_customer_price_select")
+        row = list(rows[index])
+        row[0] = "renamed_customer_price_policy"
+        rows[index] = tuple(row)
+        fixture["policies"] = rows
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            with self.assertRaisesRegex(
+                    DevelopmentMigrationHold, "0018_POLICY_IDENTITY_REJECTED"):
+                _verify_exact_catalog_contract(None)
+
+        fixture = self._catalog_fixture()
+        events, price = fixture["policy_structures"]["jous_customer_price_events_select"], \
+            fixture["policy_structures"]["jous_customer_price_select"]
+        events["tree_sha256"], price["tree_sha256"] = price["tree_sha256"], events["tree_sha256"]
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            with self.assertRaisesRegex(
+                    DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+                _verify_exact_catalog_contract(None)
+
+        fixture = self._catalog_fixture()
+        fixture["policy_structures"]["jous_customer_price_events_select"]["dependency_contract_valid"] = False
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            with self.assertRaisesRegex(
+                    DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+                _verify_exact_catalog_contract(None)
+
+        for name in operator_runner._PG17_POLICY_TREE_SHA256:
+            with self.subTest(policy=name, field="WITH_CHECK"):
+                fixture = self._catalog_fixture()
+                rows = list(fixture["policies"])
+                index = next(i for i, row in enumerate(rows) if row[0] == name)
+                row = list(rows[index])
+                row[6] = "true"
+                rows[index] = tuple(row)
+                fixture["policies"] = rows
+                with patch("run_development_migration._catalog_contract", return_value=fixture):
+                    with self.assertRaisesRegex(
+                            DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+                        _verify_exact_catalog_contract(None)
+
+    def test_pg17_policy_source_metadata_drift_holds_even_if_catalog_follows(self):
+        fixture = self._catalog_fixture()
+        name = "jous_customer_price_select"
+        expected = list(fixture["source"]["policies"][name])
+        expected[0] = "other_table"
+        fixture["source"]["policies"][name] = tuple(expected)
+        rows = list(fixture["policies"])
+        index = next(i for i, row in enumerate(rows) if row[0] == name)
+        row = list(rows[index])
+        row[1] = "other_table"
+        rows[index] = tuple(row)
+        fixture["policies"] = rows
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            with self.assertRaisesRegex(
+                    DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+                _verify_exact_catalog_contract(None)
+
+    def test_pg17_policy_metadata_remains_exact_before_using_acceptance(self):
+        for field, replacement in (
+                (1, "wrong_table"), (2, "RESTRICTIVE"), (3, "UPDATE"),
+                (4, ["wrong_role"]), (4, ["jous_runtime", "other_role"]), (4, [])):
+            with self.subTest(field=field, replacement=replacement):
+                fixture = self._catalog_fixture()
+                rows = list(fixture["policies"])
+                index = next(i for i, row in enumerate(rows)
+                             if row[0] == "jous_customer_price_select")
+                row = list(rows[index])
+                row[field] = replacement
+                rows[index] = tuple(row)
+                fixture["policies"] = rows
+                with patch("run_development_migration._catalog_contract", return_value=fixture):
+                    with self.assertRaisesRegex(
+                            DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+                        _verify_exact_catalog_contract(None)
 
     def test_constraint_query_returns_contype_as_text(self):
         class EmptyResult:
@@ -949,7 +1345,8 @@ class ExactCommitGateContractTests(unittest.TestCase):
                 return EmptyResult()
 
         connection = RecordingConnection()
-        _catalog_contract(connection)
+        with patch("run_development_migration._policy_structural_catalog", return_value={}):
+            _catalog_contract(connection)
         constraint_query = next(
             statement for statement in connection.statements
             if "pg_catalog.pg_constraint" in statement
@@ -1237,7 +1634,6 @@ class ExactCommitGateContractTests(unittest.TestCase):
             ("indexes", 0, 2, False),
             ("indexes", 0, 3, ["wrong_column"]),
             ("indexes", 0, 4, "false"),
-            ("policies", 0, 5, "false"),
             ("policies", 0, 6, "false"),
             ("policies", 0, 4, ["jous_security_reader"]),
             ("functions", 0, 4, True),

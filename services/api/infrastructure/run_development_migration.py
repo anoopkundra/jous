@@ -5,6 +5,7 @@ accepts no revision arguments: its sealed authority fixes 0009 -> 0018.
 """
 import asyncio
 import ast
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -439,6 +440,305 @@ _PG17_PARTIAL_INDEX_PREDICATE_PAIRS = {
     ),
 }
 
+# FIX12-I2 binds these exact source strings by digest and the stored PG17
+# expression trees by an OID-normalized digest. Rendered pg_get_expr text is
+# diagnostic only: relation qualification varies with the observer's
+# search_path and is not part of the acceptance contract.
+_PG17_POLICY_SOURCE_SHA256 = {
+    "jous_customer_price_events_select":
+        "3f8791f585958deb856fd960bb76a0e213ffc95e1a7141f091473efceb55286e",
+    "jous_customer_price_select":
+        "e2c1f912df88c74fa1f0c82b5a12fe7ac98abb18fb052b94c3f50cb4bd74df70",
+}
+_PG17_POLICY_TREE_SHA256 = {
+    "jous_customer_price_events_select":
+        "f32524e50cd581cc7d9d3e5675d8d9b88fca67e26fa40cd7c5a511c10e3f7993",
+    "jous_customer_price_select":
+        "662c0964f79c8e52482cfeb09c48079c3c8f55e07517a3a410df4ec996ae9922",
+}
+_PG17_POLICY_METADATA = {
+    "jous_customer_price_events_select": (
+        "customer_commercial_price_events", "permissive", "SELECT", ("jous_runtime",)),
+    "jous_customer_price_select": (
+        "customer_commercial_price_versions", "permissive", "SELECT", ("jous_runtime",)),
+}
+_PG17_POLICY_RELATIONS = {
+    "jous_customer_price_events_select": {
+        "customer_commercial_price_events": {
+            "authority_id": "uuid", "authority_version": "integer",
+        },
+        "customer_commercial_price_versions": {
+            "authority_id": "uuid", "authority_version": "integer",
+            "organization_id": "uuid",
+        },
+    },
+    "jous_customer_price_select": {
+        "customer_commercial_price_versions": {
+            "organization_id": "uuid", "approval_status": "character varying(16)",
+        },
+    },
+}
+_PG17_POLICY_DEPENDENCY_IDENTITIES = {
+    "jous_customer_price_events_select": frozenset({
+        ("public", "customer_commercial_price_events", None, None),
+        ("public", "customer_commercial_price_events", "authority_id", "uuid"),
+        ("public", "customer_commercial_price_events", "authority_version", "integer"),
+        ("public", "customer_commercial_price_versions", "authority_id", "uuid"),
+        ("public", "customer_commercial_price_versions", "authority_version", "integer"),
+        ("public", "customer_commercial_price_versions", "organization_id", "uuid"),
+    }),
+    "jous_customer_price_select": frozenset({
+        ("public", "customer_commercial_price_versions", None, None),
+        ("public", "customer_commercial_price_versions", "organization_id", "uuid"),
+        ("public", "customer_commercial_price_versions", "approval_status", "character varying(16)"),
+    }),
+}
+_PG17_POLICY_TABLES = {
+    "jous_customer_price_events_select": "customer_commercial_price_events",
+    "jous_customer_price_select": "customer_commercial_price_versions",
+}
+_PG17_POLICY_TREE_OID_FIELDS = {
+    "relation": ("relid",),
+    "function": ("funcid", "opfuncid"),
+    "operator": ("opno",),
+    "type": ("vartype", "consttype", "opresulttype", "funcresulttype",
+             "casetype", "resulttype"),
+    "collation": ("varcollid", "constcollid", "opcollid", "inputcollid",
+                  "funccollid", "casecollid", "resultcollid"),
+}
+
+
+def _policy_source_expressions():
+    """Read raw USING source from 0018; do not normalize this source contract."""
+    pattern = re.compile(
+        r"CREATE POLICY\s+(\w+)\s+ON\s+public\.(\w+)\s+AS\s+(\w+)\s+"
+        r"FOR\s+(\w+)\s+TO\s+(\w+)\s+USING\s*\((.*)\)\s*$", re.I | re.S)
+    found = {}
+    for statement in _migration_statements():
+        match = pattern.match(statement)
+        if match and match.group(1) in _PG17_POLICY_SOURCE_SHA256:
+            name, table, mode, command_name, role, expression = match.groups()
+            found[name] = (table, mode.casefold(), command_name.upper(), (role,), expression)
+    return found
+
+
+def _policy_tree_fingerprint(connection, tree):
+    """Fingerprint a PG17 pg_node_tree after resolving catalog OIDs to identities."""
+    if not isinstance(tree, str) or not tree:
+        raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+    oid_fields = {field for fields in _PG17_POLICY_TREE_OID_FIELDS.values() for field in fields}
+    values = {field: set(int(value) for value in re.findall(
+        rf":{re.escape(field)}\s+(\d+)", tree)) for field in oid_fields}
+    identities = {}
+    queries = {
+        "relation": ("SELECT c.oid,n.nspname,c.relname,c.relkind::text AS kind "
+                     "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "
+                     "ON n.oid=c.relnamespace WHERE c.oid=ANY(CAST(:oids AS oid[]))",),
+        "function": ("SELECT p.oid,n.nspname,p.proname,"
+                     "pg_catalog.pg_get_function_identity_arguments(p.oid) AS args,"
+                     "pg_catalog.pg_get_function_result(p.oid) AS result,p.provolatile::text AS volatility,"
+                     "p.proisstrict,p.prosecdef FROM pg_catalog.pg_proc p "
+                     "JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace "
+                     "WHERE p.oid=ANY(CAST(:oids AS oid[]))",),
+        "operator": ("SELECT o.oid,n.nspname,o.oprname,"
+                     "pg_catalog.format_type(o.oprleft,NULL) AS left_type,"
+                     "pg_catalog.format_type(o.oprright,NULL) AS right_type,"
+                     "pg_catalog.format_type(o.oprresult,NULL) AS result_type "
+                     "FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_namespace n "
+                     "ON n.oid=o.oprnamespace WHERE o.oid=ANY(CAST(:oids AS oid[]))",),
+        "type": ("SELECT t.oid,n.nspname,t.typname,t.typtype::text AS type_kind "
+                 "FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n "
+                 "ON n.oid=t.typnamespace WHERE t.oid=ANY(CAST(:oids AS oid[]))",),
+        "collation": ("SELECT c.oid,n.nspname,c.collname,c.collencoding "
+                      "FROM pg_catalog.pg_collation c JOIN pg_catalog.pg_namespace n "
+                      "ON n.oid=c.collnamespace WHERE c.oid=ANY(CAST(:oids AS oid[]))",),
+    }
+    for kind, fields in _PG17_POLICY_TREE_OID_FIELDS.items():
+        oids = set().union(*(values[field] for field in fields))
+        if 0 in oids:
+            oids.remove(0)
+        if not oids:
+            identities[kind] = {}
+            continue
+        rows = connection.execute(text(queries[kind][0]), {"oids": sorted(oids)}).all()
+        if len(rows) != len(oids):
+            raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+        if kind == "relation":
+            identities[kind] = {int(r[0]): f"{r[1]}.{r[2]}#relkind={r[3]}" for r in rows}
+        elif kind == "function":
+            identities[kind] = {int(r[0]):
+                f"{r[1]}.{r[2]}({r[3]})->{r[4]}#vol={r[5]}#strict={str(bool(r[6])).lower()}"
+                f"#definer={str(bool(r[7])).lower()}" for r in rows}
+        elif kind == "operator":
+            identities[kind] = {int(r[0]): f"{r[1]}.{r[2]}({r[3]},{r[4]})->{r[5]}" for r in rows}
+        elif kind == "type":
+            identities[kind] = {int(r[0]): f"{r[1]}.{r[2]}#kind={r[3]}" for r in rows}
+        else:
+            identities[kind] = {int(r[0]): f"{r[1]}.{r[2]}#encoding={r[3]}" for r in rows}
+
+    normalized = tree
+    for kind, fields in _PG17_POLICY_TREE_OID_FIELDS.items():
+        for field in fields:
+            def replace(match, _kind=kind):
+                oid = int(match.group(2))
+                if oid == 0:
+                    identity = "INVALID"
+                else:
+                    identity = identities[_kind].get(oid)
+                    if identity is None:
+                        raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+                return f"{match.group(1)}<{_kind}:{identity}>"
+            normalized = re.sub(rf"(:{re.escape(field)}\s+)(\d+)", replace, normalized)
+    normalized = _normalize_policy_constant_values(normalized)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _normalize_policy_constant_values(tree):
+    """Replace PG Datum byte dumps with typed semantic values, fail closed otherwise."""
+    pattern = re.compile(
+        r"\{CONST :consttype <type:(?P<type>[^>]+)> :consttypmod (?P<typmod>-?\d+) "
+        r":constcollid <collation:[^>]+> :constlen (?P<len>-?\d+) "
+        r":constbyval (?P<byval>true|false) :constisnull (?P<null>true|false) "
+        r":location (?P<location>-?\d+) :constvalue (?P<value><>|(?P<size>\d+) "
+        r"\[ (?P<bytes>[\d ]+) \])\}")
+    matches = list(pattern.finditer(tree))
+    if tree.count("{CONST ") != len(matches):
+        raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+
+    int_nodes = []
+    for match in matches:
+        if (match.group("type").startswith("pg_catalog.int4#") and
+                match.group("null") == "false" and match.group("byval") == "true"):
+            values = [int(value) for value in match.group("bytes").split()]
+            if len(values) < 4:
+                raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+            int_nodes.append(bytes(values[:4]))
+    byte_orders = [order for order in ("little", "big") if int_nodes and all(
+        int.from_bytes(raw, order, signed=True) in {1, 36} for raw in int_nodes)]
+    if int_nodes and len(byte_orders) != 1:
+        raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+    int_byte_order = byte_orders[0] if byte_orders else None
+
+    def replace(match):
+        type_name = match.group("type")
+        if match.group("null") == "true":
+            if match.group("value") != "<>" or match.group("byval") != "false":
+                raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+            semantic_value = "NULL"
+        else:
+            if match.group("value") == "<>":
+                raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+            values = [int(value) for value in match.group("bytes").split()]
+            if type_name.startswith("pg_catalog.bool#") and match.group("byval") == "true":
+                if not values or values[0] not in {0, 1} or any(values[1:]):
+                    raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+                semantic_value = "TRUE" if values[0] else "FALSE"
+            elif type_name.startswith("pg_catalog.int4#") and match.group("byval") == "true":
+                semantic_value = str(int.from_bytes(bytes(values[:4]), int_byte_order, signed=True))
+            elif (type_name.startswith(("pg_catalog.text#", "pg_catalog.varchar#")) and
+                  match.group("byval") == "false" and match.group("len") == "-1"):
+                raw = bytes(values)
+                if len(raw) < 4:
+                    raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+                orders = [order for order in ("little", "big") if
+                          int.from_bytes(raw[:4], order) >> 2 == int(match.group("size")) and
+                          len(raw) == int(match.group("size"))]
+                if len(orders) != 1:
+                    raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+                payload = raw[4:]
+                try:
+                    payload.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED") from None
+                semantic_value = "UTF8_HEX:" + payload.hex()
+            elif (type_name.startswith("pg_catalog.uuid#") and match.group("byval") == "false" and
+                  match.group("len") == "16" and len(values) == 16):
+                semantic_value = "UUID_HEX:" + bytes(values).hex()
+            else:
+                raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+        return (f"{{CONST :consttype <type:{type_name}> :consttypmod {match.group('typmod')} "
+                f":constcollid {match.group(0).split(':constcollid ',1)[1].split(' :constlen',1)[0]} "
+                f":constlen {match.group('len')} :constbyval {match.group('byval')} "
+                f":constisnull {match.group('null')} :location {match.group('location')} "
+                f":semanticvalue {semantic_value}}}")
+
+    return pattern.sub(replace, tree)
+
+
+def _policy_structural_catalog(connection):
+    """Read strict policy identity, dependency sets and OID-normalized PG17 trees."""
+    version_num = int(connection.execute(text(
+        "SELECT pg_catalog.current_setting('server_version_num')::integer")).scalar_one())
+    if not 170000 <= version_num < 180000:
+        raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+    names = list(_PG17_POLICY_TREE_SHA256)
+    policies = connection.execute(text("""SELECT p.oid,p.polname,p.polrelid,p.polcmd::text,
+        p.polpermissive,ARRAY(SELECT r.rolname FROM pg_catalog.unnest(p.polroles) x(oid)
+          JOIN pg_catalog.pg_roles r ON r.oid=x.oid ORDER BY r.rolname),
+        p.polqual::text,p.polwithcheck::text,n.nspname,c.relname,c.relkind::text
+        FROM pg_catalog.pg_policy p JOIN pg_catalog.pg_class c ON c.oid=p.polrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE p.polname=ANY(CAST(:names AS text[])) ORDER BY p.polname"""), {"names": names}).all()
+    if len(policies) != len(names) or {r[1] for r in policies} != set(names):
+        raise DevelopmentMigrationHold("0018_POLICY_IDENTITY_REJECTED")
+
+    resolved = {}
+    for table in {table for rels in _PG17_POLICY_RELATIONS.values() for table in rels}:
+        rows = connection.execute(text("""SELECT c.oid,c.relkind::text FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            WHERE n.nspname='public' AND c.relname=:table"""), {"table": table}).all()
+        if len(rows) != 1 or rows[0][1] != "r":
+            raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+        resolved[table] = int(rows[0][0])
+
+    dependency_rows = connection.execute(text("""SELECT p.polname,d.refobjid,d.refobjsubid,
+        n.nspname,c.relname,c.relkind::text,a.attname,
+        CASE WHEN a.attnum IS NULL THEN NULL ELSE pg_catalog.format_type(a.atttypid,a.atttypmod) END
+        FROM pg_catalog.pg_policy p JOIN pg_catalog.pg_depend d
+          ON d.classid='pg_catalog.pg_policy'::pg_catalog.regclass AND d.objid=p.oid
+         AND d.refclassid='pg_catalog.pg_class'::pg_catalog.regclass
+        JOIN pg_catalog.pg_class c ON c.oid=d.refobjid
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=d.refobjid
+          AND a.attnum=d.refobjsubid AND NOT a.attisdropped
+        WHERE p.polname=ANY(CAST(:names AS text[]))
+        ORDER BY p.polname,d.refobjid,d.refobjsubid"""), {"names": names}).all()
+    dependencies = {name: set() for name in names}
+    for row in dependency_rows:
+        dependencies[row[0]].add((int(row[1]), int(row[2]), row[3], row[4], row[5], row[6], row[7]))
+
+    result = {}
+    for row in policies:
+        oid, name, polrelid, command_name, permissive, roles, tree, with_check, schema, table, relkind = row
+        expected_table = _PG17_POLICY_TABLES[name]
+        expected_rel_oid = resolved.get(expected_table)
+        if expected_rel_oid is None or int(polrelid) != expected_rel_oid:
+            raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+        expected_deps = {(expected_rel_oid, 0, "public", expected_table, "r", None, None)}
+        for relname, columns in _PG17_POLICY_RELATIONS[name].items():
+            rel_oid = resolved[relname]
+            for column, expected_type in columns.items():
+                col_rows = connection.execute(text("""SELECT a.attnum,
+                    pg_catalog.format_type(a.atttypid,a.atttypmod) FROM pg_catalog.pg_attribute a
+                    WHERE a.attrelid=:oid AND a.attname=:column AND a.attnum>0 AND NOT a.attisdropped"""),
+                    {"oid": rel_oid, "column": column}).all()
+                if len(col_rows) != 1 or col_rows[0][1] != expected_type:
+                    raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+                expected_deps.add((rel_oid, int(col_rows[0][0]), "public", relname, "r", column, expected_type))
+        if dependencies[name] != expected_deps:
+            raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+        fingerprint = _policy_tree_fingerprint(connection, tree)
+        result[name] = {
+            "policy_oid": int(oid), "relation_oid": int(polrelid), "schema": schema,
+            "table": table, "relkind": relkind, "command": command_name,
+            "permissive": bool(permissive), "roles": tuple(roles),
+            "with_check": with_check, "tree_sha256": fingerprint,
+            "dependencies": frozenset((d[2], d[3], d[5], d[6]) for d in dependencies[name]),
+            "dependency_contract_valid": True,
+            "server_version_num": version_num,
+        }
+    return result
+
 
 def _index_predicate_matches(name, actual_catalog_predicate, expected_source_predicate):
     """Keep the two observed PG17 partial-index renderings finite and bound."""
@@ -689,6 +989,7 @@ def _catalog_contract(connection):
     return {"source": contract, "columns": [tuple(row) for row in columns],
             "constraints": [tuple(row) for row in constraints],
             "indexes": [tuple(row) for row in indexes], "policies": [tuple(row) for row in policies],
+            "policy_structures": _policy_structural_catalog(connection),
             "functions": [tuple(row) for row in functions], "triggers": [tuple(row) for row in triggers],
             "rls": [tuple(row) for row in rls]}
 
@@ -734,11 +1035,30 @@ def _verify_exact_catalog_contract(connection):
             raise DevelopmentMigrationHold("0018_INDEX_DEFINITION_REJECTED")
     if set(row[0] for row in actual["policies"]) != set(source["policies"]):
         raise DevelopmentMigrationHold("0018_POLICY_IDENTITY_REJECTED")
+    raw_policy_sources = _policy_source_expressions()
+    for name, source_digest in _PG17_POLICY_SOURCE_SHA256.items():
+        expected = source["policies"].get(name)
+        raw_source = raw_policy_sources.get(name)
+        if (expected is None or raw_source is None or expected[:4] != _PG17_POLICY_METADATA[name] or
+                expected[4] != _normalize_catalog_sql(raw_source[4]) or expected[5] is not None or
+                raw_source[:4] != _PG17_POLICY_METADATA[name] or
+                hashlib.sha256(raw_source[4].encode("utf-8")).hexdigest() != source_digest):
+            raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+    structural_policies = actual.get("policy_structures")
+    if not isinstance(structural_policies, dict) or set(structural_policies) != set(_PG17_POLICY_METADATA):
+        raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
     for row in actual["policies"]:
         expected = source["policies"][row[0]]
-        found = (row[1], row[2].casefold(), row[3].upper(), tuple(row[4]),
-                 _normalize_catalog_sql(row[5]), _normalize_catalog_sql(row[6]))
-        if found != expected:
+        found_metadata = (row[1], row[2].casefold(), row[3].upper(), tuple(row[4]))
+        structural = structural_policies.get(row[0])
+        if (found_metadata != expected[:4] or row[6] is not None or structural is None or
+                structural["schema"] != "public" or structural["table"] != expected[0] or
+                structural["relkind"] != "r" or structural["command"] != "r" or
+                not structural["permissive"] or structural["roles"] != ("jous_runtime",) or
+                structural["with_check"] is not None or structural["server_version_num"] // 10000 != 17 or
+                structural.get("dependency_contract_valid") is not True or
+                structural["dependencies"] != _PG17_POLICY_DEPENDENCY_IDENTITIES[row[0]] or
+                structural["tree_sha256"] != _PG17_POLICY_TREE_SHA256[row[0]]):
             raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
     if set(row[0] for row in actual["functions"]) != set(source["functions"]):
         raise DevelopmentMigrationHold("0018_FUNCTION_IDENTITY_REJECTED")
