@@ -450,6 +450,12 @@ _PG17_POLICY_SOURCE_SHA256 = {
     "jous_customer_price_select":
         "e2c1f912df88c74fa1f0c82b5a12fe7ac98abb18fb052b94c3f50cb4bd74df70",
 }
+_PG17_TRIGGER_SOURCE_SHA256 = {
+    "customer_commercial_price_event_guard": "62dfe68692dc40002c1dfef630bef876b122adfb66175e1449b01b9a2df53f98",
+    "customer_commercial_price_events_immutable": "4d218522e33535be61dd979d45e9ea778c2fda7d8c628dd88c589a4216e56d19",
+    "customer_commercial_price_versions_immutable": "f93d2917e2c72ad28af74f7bbdf1ce48722275eeaa41d330407d6791b7e02796",
+    "route_decision_customer_price_guard": "c183c67380d7aa0747f0fcd14ebcfa4a095efab5d0a72dd8259eaa02e1753d7f",
+}
 _PG17_POLICY_TREE_SHA256 = {
     "jous_customer_price_events_select":
         "f32524e50cd581cc7d9d3e5675d8d9b88fca67e26fa40cd7c5a511c10e3f7993",
@@ -870,6 +876,7 @@ def _published_contract():
     """Build exact object definitions from the immutable 0018 UPGRADE_SQL."""
     statements = _migration_statements()
     columns, constraints, constraint_tables, indexes, constraint_indexes, policies, functions, triggers = {}, {}, {}, {}, {}, {}, {}, {}
+    trigger_structures = {}
     for statement in statements:
         create_table = re.match(r"CREATE TABLE public\.(\w+)\s*\(", statement, re.I)
         if create_table:
@@ -920,13 +927,52 @@ def _published_contract():
             functions[name] = (returns.casefold(), " ".join(body.split()))
         trigger = re.match(r"CREATE TRIGGER\s+(\w+)\s+(.+)$", statement, re.I | re.S)
         if trigger:
+            trigger_digest = _PG17_TRIGGER_SOURCE_SHA256.get(trigger.group(1))
+            if (trigger_digest is None or
+                    hashlib.sha256(statement.encode("utf-8")).hexdigest() != trigger_digest):
+                raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
             triggers[trigger.group(1)] = _normalize_catalog_sql(trigger.group(2))
-    if not all((columns, constraints, constraint_tables, indexes, constraint_indexes, policies, functions, triggers)):
+            structural = re.fullmatch(
+                r"CREATE TRIGGER\s+(\w+)\s+(BEFORE|AFTER|INSTEAD OF)\s+(.+?)\s+"
+                r"ON\s+public\.(\w+)\s+FOR EACH\s+(ROW|STATEMENT)\s+"
+                r"EXECUTE FUNCTION\s+public\.(\w+)\s*\(([^)]*)\)", statement, re.I | re.S)
+            if not structural:
+                raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
+            name, timing, event_spec, table, orientation, function, arguments = structural.groups()
+            event_bits = {"INSERT": 4, "DELETE": 8, "UPDATE": 16, "TRUNCATE": 32}
+            bits = {"BEFORE": 2, "AFTER": 0, "INSTEAD OF": 64}[timing.upper()]
+            if orientation.upper() == "ROW":
+                bits |= 1
+            update_columns = ()
+            for event in re.split(r"\s+OR\s+", event_spec, flags=re.I):
+                update = re.fullmatch(r"UPDATE\s+OF\s+([\w,\s]+)", event.strip(), re.I)
+                if update:
+                    bits |= event_bits["UPDATE"]
+                    update_columns = tuple(col.strip() for col in update.group(1).split(","))
+                    continue
+                normalized_event = event.strip().upper()
+                if normalized_event not in event_bits:
+                    raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
+                bits |= event_bits[normalized_event]
+            if arguments.strip():
+                raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
+            trigger_structures[name] = {
+                "schema": "public", "table": table, "function_schema": "public",
+                "function": function, "function_arguments": "", "function_result": "trigger",
+                "tgtype": bits, "update_columns": update_columns,
+            }
+    authorized_triggers = {
+        "customer_commercial_price_event_guard", "customer_commercial_price_events_immutable",
+        "customer_commercial_price_versions_immutable", "route_decision_customer_price_guard",
+    }
+    if (not all((columns, constraints, constraint_tables, indexes, constraint_indexes, policies, functions, triggers)) or
+            set(triggers) != authorized_triggers or set(trigger_structures) != authorized_triggers):
         raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
     all_indexes = {**constraint_indexes, **indexes}
     return {"columns": columns, "constraints": constraints, "constraint_tables": constraint_tables,
             "indexes": all_indexes, "custom_indexes": indexes,
-            "policies": policies, "functions": functions, "triggers": triggers}
+            "policies": policies, "functions": functions, "triggers": triggers,
+            "trigger_structures": trigger_structures}
 
 
 def _catalog_contract(connection):
@@ -978,13 +1024,22 @@ def _catalog_contract(connection):
         WHERE n.nspname='public' AND c.relkind='r' AND c.relname=ANY(CAST(:tables AS text[]))
         ORDER BY c.relname"""), {"tables": ["customer_commercial_price_versions",
                                                  "customer_commercial_price_events"]}).all()
-    triggers = connection.execute(text("""SELECT t.tgname,c.relname,
-        pg_catalog.pg_get_triggerdef(t.oid,true), t.tgenabled, p.proname
+    triggers = connection.execute(text("""SELECT t.tgname, tn.nspname, c.relname, c.relkind::text,
+        t.tgisinternal, pn.nspname, p.proname,
+        pg_catalog.pg_get_function_identity_arguments(p.oid),
+        pg_catalog.pg_get_function_result(p.oid), t.tgtype,
+        t.tgenabled::text, pg_catalog.octet_length(t.tgargs), t.tgqual IS NULL,
+        t.tgconstraint=0, t.tgdeferrable, t.tginitdeferred,
+        ARRAY(SELECT a.attname FROM pg_catalog.unnest(t.tgattr::smallint[]) WITH ORDINALITY x(attnum,ord)
+          JOIN pg_catalog.pg_attribute a ON a.attrelid=t.tgrelid AND a.attnum=x.attnum
+          WHERE a.attnum>0 AND NOT a.attisdropped ORDER BY x.ord),
+        pg_catalog.pg_get_triggerdef(t.oid,true)
         FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid
         JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        JOIN pg_catalog.pg_namespace tn ON tn.oid=c.relnamespace
         JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
-        WHERE n.nspname='public' AND NOT t.tgisinternal
-          AND t.tgname=ANY(CAST(:names AS text[])) ORDER BY t.tgname"""),
+        JOIN pg_catalog.pg_namespace pn ON pn.oid=p.pronamespace
+        WHERE t.tgname=ANY(CAST(:names AS text[])) ORDER BY tn.nspname,c.relname,t.tgname"""),
         {"names": list(contract["triggers"])}).all()
     return {"source": contract, "columns": [tuple(row) for row in columns],
             "constraints": [tuple(row) for row in constraints],
@@ -1068,18 +1123,23 @@ def _verify_exact_catalog_contract(connection):
                 row[4] or row[5] != "postgres" or row[6] != ["search_path=pg_catalog"] or
                 " ".join(row[7].split()) != expected_body or not row[8]):
             raise DevelopmentMigrationHold("0018_FUNCTION_DEFINITION_REJECTED")
-    if set(row[0] for row in actual["triggers"]) != set(source["triggers"]):
+    if (len(actual["triggers"]) != len(source["triggers"]) or
+            set(row[0] for row in actual["triggers"]) != set(source["triggers"])):
         raise DevelopmentMigrationHold("0018_TRIGGER_IDENTITY_REJECTED")
     for row in actual["triggers"]:
-        expected_definition = source["triggers"][row[0]]
-        expected_table = re.search(r"\bon\s+(\w+)", expected_definition, re.I)
-        expected_table = expected_table.group(1) if expected_table else re.search(
-            r"on(\w+)", expected_definition, re.I).group(1)
-        expected_function = re.search(r"execute function\s+(\w+)", expected_definition, re.I)
-        expected_function = expected_function.group(1) if expected_function else re.search(
-            r"executefunction(\w+)", expected_definition, re.I).group(1)
-        if (row[1] != expected_table or row[4] != expected_function or
-                _normalize_catalog_sql(row[2]) != expected_definition or row[3] != "O"):
+        expected = source["trigger_structures"].get(row[0])
+        if (expected is None or row[1] != "public" or row[2] != expected["table"] or
+                row[3] != "r" or row[4] is not False or row[5] != expected["function_schema"] or
+                row[6] != expected["function"] or row[7] != expected["function_arguments"] or
+                row[8].casefold() != expected["function_result"]):
+            raise DevelopmentMigrationHold("0018_TRIGGER_IDENTITY_REJECTED")
+        actual_update_columns = tuple(row[16] or ())
+        if (row[9] != expected["tgtype"] or row[10] != "O" or row[11] != 0 or
+                row[12] is not True or row[13] is not True or row[14] is not False or
+                row[15] is not False or
+                set(actual_update_columns) != set(expected["update_columns"]) or
+                len(set(actual_update_columns)) != len(actual_update_columns) or
+                len(actual_update_columns) != len(expected["update_columns"])):
             raise DevelopmentMigrationHold("0018_TRIGGER_DEFINITION_REJECTED")
 
 

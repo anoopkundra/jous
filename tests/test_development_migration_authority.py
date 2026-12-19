@@ -924,9 +924,11 @@ class ExactCommitGateContractTests(unittest.TestCase):
                       body, True) for name, (returns, body) in source["functions"].items()]
         triggers = []
         for name, definition in source["triggers"].items():
-            target = re.search(r"on(?:public\.)?(\w+)", definition, re.I).group(1)
-            function = re.search(r"executefunction(?:public\.)?(\w+)", definition, re.I).group(1)
-            triggers.append((name, target, definition, "O", function))
+            expected = source["trigger_structures"][name]
+            triggers.append((name, "public", expected["table"], "r", False,
+                             "public", expected["function"], expected["function_arguments"],
+                             expected["function_result"], expected["tgtype"], "O", 0, True,
+                             True, False, False, expected["update_columns"], definition))
         columns = [(table, name, sql_type, not_null, default)
                    for table, specs in source["columns"].items()
                    for name, (sql_type, not_null, default) in specs.items()]
@@ -947,6 +949,26 @@ class ExactCommitGateContractTests(unittest.TestCase):
         self.assertEqual(len(contract["policies"]), 2)
         self.assertEqual(len(contract["functions"]), 3)
         self.assertEqual(len(contract["triggers"]), 4)
+        self.assertEqual(set(contract["trigger_structures"]), {
+            "customer_commercial_price_event_guard",
+            "customer_commercial_price_events_immutable",
+            "customer_commercial_price_versions_immutable",
+            "route_decision_customer_price_guard",
+        })
+
+    def test_authorized_trigger_source_drift_fails_closed(self):
+        original = operator_runner._migration_statements()
+        self.assertEqual(len(operator_runner._PG17_TRIGGER_SOURCE_SHA256), 4)
+        for name in operator_runner._PG17_TRIGGER_SOURCE_SHA256:
+            changed = list(original)
+            index = next(i for i, statement in enumerate(changed)
+                         if statement.startswith("CREATE TRIGGER " + name + " "))
+            changed[index] = changed[index].replace("BEFORE", "AFTER", 1)
+            with self.subTest(trigger=name):
+                with patch("run_development_migration._migration_statements", return_value=changed):
+                    with self.assertRaisesRegex(
+                            DevelopmentMigrationHold, "PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE"):
+                        _published_contract()
 
     def test_pg17_policy_using_source_catalog_pairs_pass_verifier_boundary(self):
         fixture = self._catalog_fixture()
@@ -1754,19 +1776,95 @@ class ExactCommitGateContractTests(unittest.TestCase):
 
     def test_trigger_timing_and_event_changes_are_rejected(self):
         fixture = self._catalog_fixture()
-        expected = fixture["triggers"][0][2]
-        for replacement in (
-                expected.replace("before", "after", 1),
-                expected.replace("updateordelete", "insert", 1)):
-            with self.subTest(definition=replacement):
+        for field, replacement in ((9, 2), (9, 23)):
+            with self.subTest(field=field, replacement=replacement):
                 altered = {key: list(rows) if isinstance(rows, list) else rows
                            for key, rows in fixture.items()}
                 row = list(altered["triggers"][0])
-                row[2] = replacement
+                row[field] = replacement
                 altered["triggers"][0] = tuple(row)
                 with patch("run_development_migration._catalog_contract", return_value=altered):
-                    with self.assertRaises(DevelopmentMigrationHold):
+                    with self.assertRaisesRegex(
+                            DevelopmentMigrationHold, "0018_TRIGGER_DEFINITION_REJECTED"):
                         _verify_exact_catalog_contract(None)
+
+    def test_trigger_deparse_variants_do_not_authorize_or_reject_structure(self):
+        fixture = self._catalog_fixture()
+        for index, row in enumerate(fixture["triggers"]):
+            changed = list(row)
+            if row[0] in {"customer_commercial_price_events_immutable",
+                          "customer_commercial_price_versions_immutable"}:
+                timing_events = "BEFORE DELETE OR UPDATE"
+            elif row[0] == "route_decision_customer_price_guard":
+                timing_events = ("BEFORE INSERT OR UPDATE OF " +
+                                 ", ".join(row[16]))
+            else:
+                timing_events = "BEFORE INSERT"
+            changed[17] = (
+                "CREATE TRIGGER " + row[0] + " " + timing_events + " ON public." + row[2]
+                + " FOR EACH ROW EXECUTE FUNCTION public." + row[6] + "()")
+            fixture["triggers"][index] = tuple(changed)
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            _verify_exact_catalog_contract(None)
+
+    def test_trigger_structural_security_mutations_reject_at_verifier_boundary(self):
+        mutations = (
+            (1, "evil"),             # wrong trigger schema
+            (2, "wrong_table"),      # wrong owning table
+            (3, "p"),                # wrong relation kind
+            (4, True),               # internal trigger
+            (5, "evil"),             # wrong function schema
+            (6, "wrong_function"),   # wrong function identity
+            (7, "integer"),          # unexpected function signature
+            (8, "text"),             # wrong return type
+            (9, 23),                 # timing/event/orientation mutation
+            (10, "D"),               # disabled
+            (11, 1),                 # unexpected trigger arguments
+            (12, False),             # non-NULL WHEN
+            (13, False),             # constraint trigger
+            (14, True),              # deferrable
+            (15, True),              # initially deferred
+            (16, ("wrong_column",)),
+        )
+        for field, replacement in mutations:
+            fixture = self._catalog_fixture()
+            row = list(fixture["triggers"][0])
+            row[field] = replacement
+            fixture["triggers"][0] = tuple(row)
+            expected_code = ("0018_TRIGGER_IDENTITY_REJECTED" if field in {1, 2, 3, 4, 5, 6, 7, 8}
+                             else "0018_TRIGGER_DEFINITION_REJECTED")
+            with self.subTest(field=field, replacement=replacement):
+                with patch("run_development_migration._catalog_contract", return_value=fixture):
+                    with self.assertRaisesRegex(DevelopmentMigrationHold, expected_code):
+                        _verify_exact_catalog_contract(None)
+
+    def test_trigger_exact_update_column_set_is_required(self):
+        fixture = self._catalog_fixture()
+        index = next(i for i, row in enumerate(fixture["triggers"])
+                     if row[0] == "route_decision_customer_price_guard")
+        row = list(fixture["triggers"][index])
+        row[16] = tuple(row[16][:-1])
+        fixture["triggers"][index] = tuple(row)
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            with self.assertRaisesRegex(
+                    DevelopmentMigrationHold, "0018_TRIGGER_DEFINITION_REJECTED"):
+                _verify_exact_catalog_contract(None)
+
+    def test_duplicate_or_missing_trigger_identity_is_rejected(self):
+        fixture = self._catalog_fixture()
+        duplicate = list(fixture["triggers"][0])
+        duplicate[1] = "evil"
+        fixture["triggers"].append(tuple(duplicate))
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            with self.assertRaisesRegex(
+                    DevelopmentMigrationHold, "0018_TRIGGER_IDENTITY_REJECTED"):
+                _verify_exact_catalog_contract(None)
+        fixture = self._catalog_fixture()
+        fixture["triggers"] = fixture["triggers"][1:]
+        with patch("run_development_migration._catalog_contract", return_value=fixture):
+            with self.assertRaisesRegex(
+                    DevelopmentMigrationHold, "0018_TRIGGER_IDENTITY_REJECTED"):
+                _verify_exact_catalog_contract(None)
 
     def test_sql_normalization_preserves_literal_case(self):
         self.assertNotEqual(
