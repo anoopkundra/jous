@@ -1104,6 +1104,10 @@ class ExactCommitGateContractTests(unittest.TestCase):
             operator_runner._policy_tree_fingerprint(
                 EmptyConnection(), "{CONST :consttype 999999 :constvalue <>}")
 
+        with self.assertRaisesRegex(
+                DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+            operator_runner._policy_tree_fingerprint(EmptyConnection(), "{FUTUREPGNODE :value 1}")
+
         for field, node in (("function", "{FUNCEXPR :funcid 999999}"),
                             ("operator", "{OPEXPR :opno 999999}")):
             with self.subTest(catalog_identity=field):
@@ -1120,16 +1124,18 @@ class ExactCommitGateContractTests(unittest.TestCase):
                 return self.rows
 
         class IdentityConnection:
-            def __init__(self, function_oid, operator_oid, collation_oid, operator_name="~"):
+            def __init__(self, function_oid, operator_oid, collation_oid, operator_name="~",
+                         function_name="current_setting"):
                 self.function_oid = function_oid
                 self.operator_oid = operator_oid
                 self.collation_oid = collation_oid
                 self.operator_name = operator_name
+                self.function_name = function_name
 
             def execute(self, statement, _parameters):
                 sql = str(statement)
                 if "pg_catalog.pg_proc" in sql:
-                    return Result([(self.function_oid, "pg_catalog", "current_setting",
+                    return Result([(self.function_oid, "pg_catalog", self.function_name,
                                     "text, boolean", "text", "s", True, False)])
                 if "pg_catalog.pg_operator" in sql:
                     return Result([(self.operator_oid, "pg_catalog", self.operator_name,
@@ -1150,6 +1156,9 @@ class ExactCommitGateContractTests(unittest.TestCase):
         changed = operator_runner._policy_tree_fingerprint(
             IdentityConnection(210, 110, 310, operator_name="="), tree_b)
         self.assertNotEqual(fingerprint_a, changed)
+        changed_function = operator_runner._policy_tree_fingerprint(
+            IdentityConnection(210, 110, 310, function_name="length"), tree_b)
+        self.assertNotEqual(fingerprint_a, changed_function)
 
     def test_pg17_policy_constants_normalize_by_semantic_value_across_endianness(self):
         def constant(type_name, length, byval, is_null, value):
@@ -1159,8 +1168,8 @@ class ExactCommitGateContractTests(unittest.TestCase):
                     f":constisnull {str(is_null).lower()} :location -1 :constvalue {value}}}")
 
         def tree(order):
-            int36 = [36, 0, 0, 0, 0, 0, 0, 0] if order == "little" else [0, 0, 0, 36, 0, 0, 0, 0]
-            int1 = [1, 0, 0, 0, 0, 0, 0, 0] if order == "little" else [0, 0, 0, 1, 0, 0, 0, 0]
+            int36 = [36, 0, 0, 0, 0, 0, 0, 0] if order == "little" else [0, 0, 0, 0, 0, 0, 0, 36]
+            int1 = [1, 0, 0, 0, 0, 0, 0, 0] if order == "little" else [0, 0, 0, 0, 0, 0, 0, 1]
             head = [24, 0, 0, 0] if order == "little" else [0, 0, 0, 24]
             text_bytes = head + [65, 66]
             return " ".join((
@@ -1181,6 +1190,181 @@ class ExactCommitGateContractTests(unittest.TestCase):
         self.assertIn("semanticvalue 36", little)
         self.assertIn("semanticvalue UTF8_HEX:4142", little)
         self.assertIn("semanticvalue NULL", little)
+
+    def test_pg17_policy_constants_normalize_zero_and_unknown_cstrings(self):
+        def constant(type_name, length, byval, value):
+            return (f"{{CONST :consttype <type:{type_name}> :consttypmod -1 "
+                    ":constcollid <collation:INVALID> "
+                    f":constlen {length} :constbyval {str(byval).lower()} "
+                    f":constisnull false :location -1 :constvalue {value}}}")
+
+        zero = constant("pg_catalog.int4#kind=b", 4, True,
+                        "4 [ 0 0 0 0 0 0 0 0 ]")
+        cstring = constant("pg_catalog.unknown#kind=p", -2, False,
+                           "13 [ 105 110 112 117 116 95 116 111 107 101 110 115 0 ]")
+        normalized = operator_runner._normalize_policy_constant_values(zero + " " + cstring)
+        self.assertIn("semanticvalue 0", normalized)
+        self.assertIn("semanticvalue CSTRING_UTF8_HEX:696e7075745f746f6b656e73", normalized)
+
+        for changed in (
+                constant("pg_catalog.unknown#kind=p", -2, False,
+                         "13 [ 105 110 112 117 116 95 116 111 107 101 110 115 1 ]"),
+                constant("pg_catalog.unknown#kind=p", -2, False,
+                         "12 [ 105 110 112 117 116 95 116 111 107 101 110 115 ]"),
+                constant("pg_catalog.int4#kind=b", 4, True,
+                         "4 [ 1 0 0 0 0 0 0 1 ]"),
+        ):
+            with self.assertRaisesRegex(
+                    DevelopmentMigrationHold, "0018_POLICY_DEFINITION_REJECTED"):
+                operator_runner._normalize_policy_constant_values(changed)
+
+    def test_pg17_0009_policy_contract_is_complete_and_bound_to_migration_source(self):
+        contract = operator_runner._DEVELOPMENT_0009_POLICY_SOURCE_CONTRACT
+        self.assertEqual(operator_runner._DEVELOPMENT_0009_POLICY_STRUCTURE_VERSION,
+                         "JOUS_DEVELOPMENT_0009_POLICY_STRUCTURE_V1")
+        self.assertEqual(len(contract), 36)
+        source_root = ROOT / "services/api/migrations/versions"
+        captured = {}
+
+        class SourceOp:
+            def __init__(self):
+                self.statements = []
+
+            def execute(self, statement, *_args, **_kwargs):
+                self.statements.append(str(statement))
+
+            def __getattr__(self, _name):
+                return lambda *_args, **_kwargs: None
+
+        for path in sorted(source_root.glob("000[1-9]_*.py")):
+            spec = importlib.util.spec_from_file_location("b4_source_" + path.stem, path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            source_op = SourceOp()
+            module.op = source_op
+            module.upgrade()
+            blob = hashlib.sha1(
+                b"blob " + str(len(path.read_bytes().replace(b"\r\n", b"\n"))).encode("ascii") +
+                b"\0" + path.read_bytes().replace(b"\r\n", b"\n")
+            ).hexdigest()
+            for statement in source_op.statements:
+                match = re.match(r"\s*(CREATE|DROP)\s+POLICY\s+(\w+)", statement, re.I)
+                if not match:
+                    continue
+                action, name = match.groups()
+                if action.upper() == "DROP":
+                    captured.pop(name, None)
+                else:
+                    captured[name] = (path, blob, hashlib.sha256(statement.encode()).hexdigest(), statement)
+        self.assertEqual(set(captured), set(contract))
+        command_codes = {"SELECT": "r", "INSERT": "a", "UPDATE": "w", "DELETE": "d", "ALL": "*"}
+        source_policy = re.compile(
+            r"CREATE\s+POLICY\s+(\w+)\s+ON\s+(\w+)\.(\w+)\s+"
+            r"(?:AS\s+(PERMISSIVE|RESTRICTIVE)\s+)?FOR\s+(\w+)\s+TO\s+([\w, ]+?)\s+"
+            r"(?:USING|WITH\s+CHECK)\s*\(", re.I | re.S)
+        for name, (path, blob, statement_sha, statement) in captured.items():
+            match = source_policy.match(statement)
+            self.assertIsNotNone(match, name)
+            source_name, schema, table, mode, command, roles = match.groups()
+            expected = contract[name]
+            with self.subTest(policy=name):
+                self.assertEqual(source_name, name)
+                self.assertEqual(contract[name]["source_path"],
+                                 path.relative_to(ROOT).as_posix())
+                self.assertEqual(contract[name]["source_blob"], blob)
+                self.assertEqual(contract[name]["source_statement_sha256"], statement_sha)
+                self.assertEqual((schema, table), (expected["schema"], expected["table"]))
+                self.assertEqual(command_codes[command.upper()], expected["command"])
+                self.assertEqual((mode or "PERMISSIVE").casefold() == "permissive",
+                                 expected["permissive"])
+                self.assertEqual(tuple(role.strip() for role in roles.split(",")),
+                                 tuple(expected["roles"]))
+                self.assertEqual(len(contract[name]["using_sha256"] or ""),
+                                 64 if contract[name]["using_sha256"] else 0)
+                self.assertEqual(len(contract[name]["with_check_sha256"] or ""),
+                                 64 if contract[name]["with_check_sha256"] else 0)
+                self.assertTrue(contract[name]["dependencies"])
+
+    def test_pg17_0009_policy_structural_verifier_checks_complete_inventory(self):
+        contract = operator_runner._DEVELOPMENT_0009_POLICY_SOURCE_CONTRACT
+
+        class Result:
+            def __init__(self, rows=(), scalar=None):
+                self.rows = list(rows)
+                self.scalar = scalar
+
+            def all(self):
+                return self.rows
+
+            def scalar_one(self):
+                return self.scalar
+
+        class PolicyConnection:
+            def __init__(self):
+                self.version = 170011
+                self.rows = []
+                self.by_oid = {}
+                for oid, (name, expected) in enumerate(sorted(contract.items()), 1000):
+                    relation_oid = 2000 + oid
+                    self.by_oid[oid] = expected["dependencies"]
+                    self.rows.append((oid, name, relation_oid, expected["command"],
+                                      expected["permissive"], expected["roles"],
+                                      "USING:" + name if expected["using_sha256"] else None,
+                                      "CHECK:" + name if expected["with_check_sha256"] else None,
+                                      expected["schema"], expected["table"], "r"))
+
+            def execute(self, statement, params=None):
+                sql = str(statement)
+                if "server_version_num" in sql:
+                    return Result(scalar=self.version)
+                if "FROM pg_catalog.pg_policy p" in sql:
+                    return Result(self.rows)
+                if "FROM pg_catalog.pg_depend d" in sql:
+                    oid = int(params["oid"])
+                    return Result([tuple(item) for item in self.by_oid[oid]])
+                raise AssertionError("unexpected query in policy verifier test: " + sql)
+
+        def run(connection):
+            def fingerprint(_connection, tree):
+                if tree.endswith(":mutated"):
+                    return "0" * 64
+                name = tree.split(":", 1)[1]
+                return contract[name]["using_sha256" if tree.startswith("USING:")
+                                      else "with_check_sha256"]
+
+            with patch("run_development_migration._policy_tree_fingerprint",
+                       side_effect=fingerprint):
+                return operator_runner._development_0009_policy_structural_catalog(connection)
+
+        verified = run(PolicyConnection())
+        self.assertEqual(set(verified), set(contract))
+        self.assertEqual(len(verified), 36)
+
+        mutations = (
+            ("missing", lambda c: c.rows.pop()),
+            ("extra", lambda c: c.rows.append(c.rows[0])),
+            ("wrong_name", lambda c: c.rows.__setitem__(0, c.rows[0][:1] + ("evil_policy",) + c.rows[0][2:])),
+            ("wrong_table", lambda c: c.rows.__setitem__(0, c.rows[0][:9] + ("evil_table",) + c.rows[0][10:])),
+            ("wrong_schema", lambda c: c.rows.__setitem__(0, c.rows[0][:8] + ("evil",) + c.rows[0][9:])),
+            ("wrong_command", lambda c: c.rows.__setitem__(0, c.rows[0][:3] + ("r",) + c.rows[0][4:])),
+            ("wrong_role", lambda c: c.rows.__setitem__(0, c.rows[0][:5] + (["evil_role"],) + c.rows[0][6:])),
+            ("dependency", lambda c: c.by_oid.update({c.rows[0][0]: []})),
+            ("using", lambda c: c.rows.__setitem__(0, c.rows[0][:6] + ("USING:mutated",) + c.rows[0][7:])),
+            ("with_check", lambda c: c.rows.__setitem__(0, c.rows[0][:7] + ("CHECK:mutated",) + c.rows[0][8:])),
+            ("unsupported_version", lambda c: setattr(c, "version", 160000)),
+        )
+        for label, mutate in mutations:
+            with self.subTest(mutation=label):
+                connection = PolicyConnection()
+                mutate(connection)
+                with self.assertRaises(DevelopmentMigrationHold):
+                    run(connection)
+
+        name = next(iter(contract))
+        with patch.dict(contract, {name: dict(contract[name], source_blob="0" * 40)}):
+            with self.assertRaisesRegex(
+                    DevelopmentMigrationHold, "PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE"):
+                run(PolicyConnection())
 
     def test_pg17_policy_structural_catalog_missing_relation_fails_closed(self):
         class Result:

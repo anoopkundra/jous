@@ -6,6 +6,7 @@ accepts no revision arguments: its sealed authority fixes 0009 -> 0018.
 import asyncio
 import ast
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -444,6 +445,2501 @@ _PG17_PARTIAL_INDEX_PREDICATE_PAIRS = {
 # expression trees by an OID-normalized digest. Rendered pg_get_expr text is
 # diagnostic only: relation qualification varies with the observer's
 # search_path and is not part of the acceptance contract.
+# Source-derived from migrations 0001-0009 and materialized on disposable PG17.11.
+# All relation/column identities are stable names; no database OID is persisted.
+_DEVELOPMENT_0009_POLICY_STRUCTURE_VERSION = "JOUS_DEVELOPMENT_0009_POLICY_STRUCTURE_V1"
+_DEVELOPMENT_0009_POLICY_SOURCE_CONTRACT = json.loads(r'''
+{
+  "jous_economic_receipts_processor_insert": {
+    "command": "a",
+    "dependencies": [
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        "execution_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        "project_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        "route_decision_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        "task_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        "usage_event_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "execution_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "project_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "route_decision_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "task_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "usage_event_id",
+        "uuid"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_economic_processor"
+    ],
+    "schema": "public",
+    "source_blob": "499b45f425f7496133d43d4de85eb208efbe1adb",
+    "source_path": "services/api/migrations/versions/0009_economic_ledger_core.py",
+    "source_statement_sha256": "0bb2f12c1909a0e1e0570e76bdd95a7788e55757e1225228943475c04e7cff71",
+    "table": "economic_receipts",
+    "using_sha256": null,
+    "with_check_sha256": "fa5f868a57a638fd65d369a631b3c5f5d021546c4b90034d9eb147e53923dd12"
+  },
+  "jous_economic_receipts_processor_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        null,
+        null
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_economic_processor"
+    ],
+    "schema": "public",
+    "source_blob": "499b45f425f7496133d43d4de85eb208efbe1adb",
+    "source_path": "services/api/migrations/versions/0009_economic_ledger_core.py",
+    "source_statement_sha256": "83dea3e2ab4be4ed837d2adb7fe36b4e57fb325a69d60a6efde19de550117d5d",
+    "table": "economic_receipts",
+    "using_sha256": "528d23af079c41ef0175518770ae6f3e7eda5554b214018704971b810eb7a21d",
+    "with_check_sha256": null
+  },
+  "jous_executions_economic_processor_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "executions",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "task_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "execution_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "task_id",
+        "uuid"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_economic_processor"
+    ],
+    "schema": "public",
+    "source_blob": "499b45f425f7496133d43d4de85eb208efbe1adb",
+    "source_path": "services/api/migrations/versions/0009_economic_ledger_core.py",
+    "source_statement_sha256": "370aeb63c9fe2f53214ca0f2570d87b00d729f626b349a2e92bb7076a5a060d3",
+    "table": "executions",
+    "using_sha256": "6d309405613979869e2540a3ea9b67b5912c67d7b761715fd77dcef0a3713ea3",
+    "with_check_sha256": null
+  },
+  "jous_executions_insert": {
+    "command": "a",
+    "dependencies": [
+      [
+        "public",
+        "executions",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "project_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "request_started_at",
+        "timestamp with time zone"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "response_received_at",
+        "timestamp with time zone"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "task_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "role",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "status",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "created_at",
+        "timestamp with time zone"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "dispatch_deadline_at",
+        "timestamp with time zone"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "project_id",
+        "uuid"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "b231e92d92110e725fbcdd55ebd1604b3b3b36dd",
+    "source_path": "services/api/migrations/versions/0003_project_tasks_executions.py",
+    "source_statement_sha256": "8159e29558e39f2cc1d7768a7b99df1e7535ccb7c5fa8da5301befef6094d5c3",
+    "table": "executions",
+    "using_sha256": null,
+    "with_check_sha256": "35a71fd48f66631dca672fe307d423e21dace1f6acb793edff1af6d0c8723975"
+  },
+  "jous_executions_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "executions",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "project_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "task_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "project_id",
+        "uuid"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "b231e92d92110e725fbcdd55ebd1604b3b3b36dd",
+    "source_path": "services/api/migrations/versions/0003_project_tasks_executions.py",
+    "source_statement_sha256": "355c106b415f2f98eb4e11bd2f0108d008bbaca8c47fdb06fd3153b1611b6c7d",
+    "table": "executions",
+    "using_sha256": "7b50a0ce666c4f36866fc95759686e8911d32210bb2a7e10e94cd7b3b5b41c48",
+    "with_check_sha256": null
+  },
+  "jous_ledger_accounts_processor_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "ledger_accounts",
+        "r",
+        null,
+        null
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_economic_processor"
+    ],
+    "schema": "public",
+    "source_blob": "499b45f425f7496133d43d4de85eb208efbe1adb",
+    "source_path": "services/api/migrations/versions/0009_economic_ledger_core.py",
+    "source_statement_sha256": "a1c7e84b605bd8b84a5993e8f7445ba39854a7dc7d465e665cbd829568a1e93b",
+    "table": "ledger_accounts",
+    "using_sha256": "528d23af079c41ef0175518770ae6f3e7eda5554b214018704971b810eb7a21d",
+    "with_check_sha256": null
+  },
+  "jous_ledger_entries_processor_insert": {
+    "command": "a",
+    "dependencies": [
+      [
+        "public",
+        "ledger_accounts",
+        "r",
+        "currency",
+        "character(3)"
+      ],
+      [
+        "public",
+        "ledger_accounts",
+        "r",
+        "ledger_account_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "ledger_accounts",
+        "r",
+        "postable",
+        "boolean"
+      ],
+      [
+        "public",
+        "ledger_entries",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "ledger_entries",
+        "r",
+        "currency",
+        "character(3)"
+      ],
+      [
+        "public",
+        "ledger_entries",
+        "r",
+        "ledger_account_id",
+        "uuid"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_economic_processor"
+    ],
+    "schema": "public",
+    "source_blob": "499b45f425f7496133d43d4de85eb208efbe1adb",
+    "source_path": "services/api/migrations/versions/0009_economic_ledger_core.py",
+    "source_statement_sha256": "49943c6160a55cb39e341c6c359ae098b4814cf1f7da66614f8f0010152696b6",
+    "table": "ledger_entries",
+    "using_sha256": null,
+    "with_check_sha256": "a1181079be8719b44f932502f35b4ae238bb3f677d59ec64ed4060d6d40b7281"
+  },
+  "jous_ledger_entries_processor_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "ledger_entries",
+        "r",
+        null,
+        null
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_economic_processor"
+    ],
+    "schema": "public",
+    "source_blob": "499b45f425f7496133d43d4de85eb208efbe1adb",
+    "source_path": "services/api/migrations/versions/0009_economic_ledger_core.py",
+    "source_statement_sha256": "901169db16835b51ac4955cc6c9b1bd78911d2d6fa8562b7d8def6c2bc56b4ce",
+    "table": "ledger_entries",
+    "using_sha256": "528d23af079c41ef0175518770ae6f3e7eda5554b214018704971b810eb7a21d",
+    "with_check_sha256": null
+  },
+  "jous_ledger_transactions_processor_insert": {
+    "command": "a",
+    "dependencies": [
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        "assessment_status",
+        "character varying(24)"
+      ],
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        "canonical_digest",
+        "bytea"
+      ],
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        "computed_usage_cost_usd",
+        "numeric(50,18)"
+      ],
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        "cost_bearer",
+        "character varying(24)"
+      ],
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        "economic_receipt_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "economic_receipts",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "ledger_transactions",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "ledger_transactions",
+        "r",
+        "economic_receipt_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "ledger_transactions",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "ledger_transactions",
+        "r",
+        "source_digest",
+        "bytea"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_economic_processor"
+    ],
+    "schema": "public",
+    "source_blob": "499b45f425f7496133d43d4de85eb208efbe1adb",
+    "source_path": "services/api/migrations/versions/0009_economic_ledger_core.py",
+    "source_statement_sha256": "aba5e572e8df9dd000f425d7e104e0c94798623b8db646e8bdc29c794d087c83",
+    "table": "ledger_transactions",
+    "using_sha256": null,
+    "with_check_sha256": "372193adb2e965cb93bceb5438d2afa1741dc58a427fc8dad8518a532594afa8"
+  },
+  "jous_ledger_transactions_processor_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "ledger_transactions",
+        "r",
+        null,
+        null
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_economic_processor"
+    ],
+    "schema": "public",
+    "source_blob": "499b45f425f7496133d43d4de85eb208efbe1adb",
+    "source_path": "services/api/migrations/versions/0009_economic_ledger_core.py",
+    "source_statement_sha256": "10efea051eafa4f3f623ef6c88b1d07cf2a989ee20148b609e5d7c41af98c5fa",
+    "table": "ledger_transactions",
+    "using_sha256": "528d23af079c41ef0175518770ae6f3e7eda5554b214018704971b810eb7a21d",
+    "with_check_sha256": null
+  },
+  "jous_organization_memberships_guard": {
+    "command": "*",
+    "dependencies": [
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "role",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "role",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "status",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "status",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "status",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "status",
+        "character varying(32)"
+      ]
+    ],
+    "permissive": false,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "cae08d9cf548480fb5d064becca1e89ca2dd898b",
+    "source_path": "services/api/migrations/versions/0002_runtime_rls.py",
+    "source_statement_sha256": "35a9ac86b9d0f826e53d0336060115dcd8f20f57a8f8a004ec7ffd99db2e0fd0",
+    "table": "organization_memberships",
+    "using_sha256": "c599efa3a579745fafab379bf47c8b344daf13765b6094fc8e5c2333ad835c2d",
+    "with_check_sha256": "c599efa3a579745fafab379bf47c8b344daf13765b6094fc8e5c2333ad835c2d"
+  },
+  "jous_organization_memberships_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "role",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "status",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "status",
+        "character varying(32)"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "cae08d9cf548480fb5d064becca1e89ca2dd898b",
+    "source_path": "services/api/migrations/versions/0002_runtime_rls.py",
+    "source_statement_sha256": "cac8bfaa2c4dc7e292aba22fb4f6c99b439a6ab609cf83d0f100e33638cff317",
+    "table": "organization_memberships",
+    "using_sha256": "c599efa3a579745fafab379bf47c8b344daf13765b6094fc8e5c2333ad835c2d",
+    "with_check_sha256": null
+  },
+  "jous_organizations_guard": {
+    "command": "*",
+    "dependencies": [
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organizations",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "organizations",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organizations",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organizations",
+        "r",
+        "status",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organizations",
+        "r",
+        "status",
+        "character varying(32)"
+      ]
+    ],
+    "permissive": false,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "cae08d9cf548480fb5d064becca1e89ca2dd898b",
+    "source_path": "services/api/migrations/versions/0002_runtime_rls.py",
+    "source_statement_sha256": "ca5ad97b4c1bdd3ab5c3fd767dbbdecab940377d53bdffcaaf2110ebd59d3186",
+    "table": "organizations",
+    "using_sha256": "e8845e9438d0d6840d4cf1c8ab4da014c6525280e1b7aed8e15b151c0822f205",
+    "with_check_sha256": "e8845e9438d0d6840d4cf1c8ab4da014c6525280e1b7aed8e15b151c0822f205"
+  },
+  "jous_organizations_helper_read": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "organizations",
+        "r",
+        null,
+        null
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_security_reader"
+    ],
+    "schema": "public",
+    "source_blob": "cae08d9cf548480fb5d064becca1e89ca2dd898b",
+    "source_path": "services/api/migrations/versions/0002_runtime_rls.py",
+    "source_statement_sha256": "efda6b8bb7b6fecf55a5e287b7c1d6d1ba31c713190885181addcb95911dfb03",
+    "table": "organizations",
+    "using_sha256": "528d23af079c41ef0175518770ae6f3e7eda5554b214018704971b810eb7a21d",
+    "with_check_sha256": null
+  },
+  "jous_organizations_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organizations",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "organizations",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organizations",
+        "r",
+        "status",
+        "character varying(32)"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "cae08d9cf548480fb5d064becca1e89ca2dd898b",
+    "source_path": "services/api/migrations/versions/0002_runtime_rls.py",
+    "source_statement_sha256": "5a232bc9415c0c4c121bcdb98595c39b01c060eeded0325621e47b736a9a588f",
+    "table": "organizations",
+    "using_sha256": "e8845e9438d0d6840d4cf1c8ab4da014c6525280e1b7aed8e15b151c0822f205",
+    "with_check_sha256": null
+  },
+  "jous_organizations_update": {
+    "command": "w",
+    "dependencies": [
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organizations",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "organizations",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organizations",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organizations",
+        "r",
+        "status",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organizations",
+        "r",
+        "status",
+        "character varying(32)"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "cae08d9cf548480fb5d064becca1e89ca2dd898b",
+    "source_path": "services/api/migrations/versions/0002_runtime_rls.py",
+    "source_statement_sha256": "c9efc1cc9dd929b5b0c949da0c797665550f589c4399e6da62f013ef224e6558",
+    "table": "organizations",
+    "using_sha256": "e8845e9438d0d6840d4cf1c8ab4da014c6525280e1b7aed8e15b151c0822f205",
+    "with_check_sha256": "e8845e9438d0d6840d4cf1c8ab4da014c6525280e1b7aed8e15b151c0822f205"
+  },
+  "jous_projects_guard": {
+    "command": "*",
+    "dependencies": [
+      [
+        "public",
+        "organizations",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organizations",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        "organization_id",
+        "uuid"
+      ]
+    ],
+    "permissive": false,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "cae08d9cf548480fb5d064becca1e89ca2dd898b",
+    "source_path": "services/api/migrations/versions/0002_runtime_rls.py",
+    "source_statement_sha256": "63dd95f16c6ccd4eb66af94571fa884c04fb5937b66e38b10296401333c71dc4",
+    "table": "projects",
+    "using_sha256": "7a4d367458e469706df8e980c05d459c85f039b0cde667e297b181759f95566b",
+    "with_check_sha256": "7a4d367458e469706df8e980c05d459c85f039b0cde667e297b181759f95566b"
+  },
+  "jous_projects_insert": {
+    "command": "a",
+    "dependencies": [
+      [
+        "public",
+        "organizations",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        "organization_id",
+        "uuid"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "cae08d9cf548480fb5d064becca1e89ca2dd898b",
+    "source_path": "services/api/migrations/versions/0002_runtime_rls.py",
+    "source_statement_sha256": "167b6319e3f88d453c0ba8b8311625661ff32a2644c8ad107a87c4ab4e56887a",
+    "table": "projects",
+    "using_sha256": null,
+    "with_check_sha256": "7a4d367458e469706df8e980c05d459c85f039b0cde667e297b181759f95566b"
+  },
+  "jous_projects_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "organizations",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        "organization_id",
+        "uuid"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "cae08d9cf548480fb5d064becca1e89ca2dd898b",
+    "source_path": "services/api/migrations/versions/0002_runtime_rls.py",
+    "source_statement_sha256": "78256447f620f6a635933df5c1654f541fa4c556395838acad57201d28ed2f68",
+    "table": "projects",
+    "using_sha256": "7a4d367458e469706df8e980c05d459c85f039b0cde667e297b181759f95566b",
+    "with_check_sha256": null
+  },
+  "jous_projects_update": {
+    "command": "w",
+    "dependencies": [
+      [
+        "public",
+        "organizations",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organizations",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        "organization_id",
+        "uuid"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "cae08d9cf548480fb5d064becca1e89ca2dd898b",
+    "source_path": "services/api/migrations/versions/0002_runtime_rls.py",
+    "source_statement_sha256": "d3147f1b1453d86a193fff3b2a7fac7bfb5bc303db40ac8aa25ad4e8d993ed10",
+    "table": "projects",
+    "using_sha256": "7a4d367458e469706df8e980c05d459c85f039b0cde667e297b181759f95566b",
+    "with_check_sha256": "7a4d367458e469706df8e980c05d459c85f039b0cde667e297b181759f95566b"
+  },
+  "jous_route_decisions_economic_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "route_decisions",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "task_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "route_decision_id",
+        "uuid"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_economic_processor"
+    ],
+    "schema": "public",
+    "source_blob": "499b45f425f7496133d43d4de85eb208efbe1adb",
+    "source_path": "services/api/migrations/versions/0009_economic_ledger_core.py",
+    "source_statement_sha256": "137ad47383f53cda98cf82870f06e258fefd3646dc8eba83a386917f208505d5",
+    "table": "route_decisions",
+    "using_sha256": "f02b97672190d764a3ff8b4df741cdb76ea4495095e0fe3134f1799dab63288f",
+    "with_check_sha256": null
+  },
+  "jous_route_decisions_insert": {
+    "command": "a",
+    "dependencies": [
+      [
+        "public",
+        "route_decisions",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "billing_basis",
+        "character varying(64)"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "currency",
+        "character varying(3)"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "pricing_version_id",
+        "character varying(255)"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "project_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "selected_route_id",
+        "character varying(255)"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "selected_route_version",
+        "integer"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "service_tier",
+        "character varying(255)"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "task_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "route_pricing_versions",
+        "r",
+        "billing_basis",
+        "character varying(64)"
+      ],
+      [
+        "public",
+        "route_pricing_versions",
+        "r",
+        "currency",
+        "character varying(3)"
+      ],
+      [
+        "public",
+        "route_pricing_versions",
+        "r",
+        "pricing_version_id",
+        "character varying(255)"
+      ],
+      [
+        "public",
+        "route_pricing_versions",
+        "r",
+        "route_id",
+        "character varying(255)"
+      ],
+      [
+        "public",
+        "route_pricing_versions",
+        "r",
+        "route_version",
+        "integer"
+      ],
+      [
+        "public",
+        "route_pricing_versions",
+        "r",
+        "service_tier",
+        "character varying(255)"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "project_id",
+        "uuid"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "7f7af9199a83277a2a78d77e203653cf4a54c04f",
+    "source_path": "services/api/migrations/versions/0005_route_economics.py",
+    "source_statement_sha256": "7a5d4b5e202ceac02bec751e471afb643f1ca388367289178c3fab25a1a6e0d1",
+    "table": "route_decisions",
+    "using_sha256": null,
+    "with_check_sha256": "c2ec5eb978c0f9cd3ac828fb265c5291e11ec87bed65d836f15798659438753c"
+  },
+  "jous_route_decisions_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "route_decisions",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "project_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "task_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "project_id",
+        "uuid"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "7f7af9199a83277a2a78d77e203653cf4a54c04f",
+    "source_path": "services/api/migrations/versions/0005_route_economics.py",
+    "source_statement_sha256": "085d793243ca42c9fe4a5adbf0bbe2833156bd53b74b87428f269f07d28cbb46",
+    "table": "route_decisions",
+    "using_sha256": "8ac842c5c37b7b6a5a54ba65aaabad03bcf0b5b39bc1cd36eda7ada9e1a812bd",
+    "with_check_sha256": null
+  },
+  "jous_route_pricing_economic_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "pricing_version_id",
+        "character varying(255)"
+      ],
+      [
+        "public",
+        "route_pricing_versions",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "route_pricing_versions",
+        "r",
+        "pricing_version_id",
+        "character varying(255)"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_economic_processor"
+    ],
+    "schema": "public",
+    "source_blob": "499b45f425f7496133d43d4de85eb208efbe1adb",
+    "source_path": "services/api/migrations/versions/0009_economic_ledger_core.py",
+    "source_statement_sha256": "8cb4a0e20ba5ae04bdbbb419e4f159ea89950a428b740b2361967ca6e0e2baf8",
+    "table": "route_pricing_versions",
+    "using_sha256": "04cfcc9055243ebd27861480efd062b32fec930e840b72543f2a2553b435a540",
+    "with_check_sha256": null
+  },
+  "jous_route_pricing_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "route_pricing_revocations",
+        "r",
+        "pricing_version_id",
+        "character varying(255)"
+      ],
+      [
+        "public",
+        "route_pricing_versions",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "route_pricing_versions",
+        "r",
+        "pricing_status",
+        "character varying(16)"
+      ],
+      [
+        "public",
+        "route_pricing_versions",
+        "r",
+        "pricing_version_id",
+        "character varying(255)"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "7f7af9199a83277a2a78d77e203653cf4a54c04f",
+    "source_path": "services/api/migrations/versions/0005_route_economics.py",
+    "source_statement_sha256": "f317c39339443b0ad4477de66ed9d21a1425f5c7c8d276353ce3483d479a37c7",
+    "table": "route_pricing_versions",
+    "using_sha256": "5d8bc45896e45b22efa6aefa0ce860b2ee75880df515d5f2124c4680a8905313",
+    "with_check_sha256": null
+  },
+  "jous_route_revocations_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "route_pricing_revocations",
+        "r",
+        null,
+        null
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "7f7af9199a83277a2a78d77e203653cf4a54c04f",
+    "source_path": "services/api/migrations/versions/0005_route_economics.py",
+    "source_statement_sha256": "a51d1f6bda4ec3c650f498ce30df0cf6395490c610da783fd5be68279c92a1df",
+    "table": "route_pricing_revocations",
+    "using_sha256": "528d23af079c41ef0175518770ae6f3e7eda5554b214018704971b810eb7a21d",
+    "with_check_sha256": null
+  },
+  "jous_tasks_insert": {
+    "command": "a",
+    "dependencies": [
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "role",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "status",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        "status",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "project_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "status",
+        "character varying(32)"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "b231e92d92110e725fbcdd55ebd1604b3b3b36dd",
+    "source_path": "services/api/migrations/versions/0003_project_tasks_executions.py",
+    "source_statement_sha256": "b854d518a48b6b72fc1cdf68b0b31e71f41c3fb49178a8f837945a5df49a6dbc",
+    "table": "tasks",
+    "using_sha256": null,
+    "with_check_sha256": "a5884e15f0b46361d20e7cbca0b40e8f21365b775d3071f4a78b2bf17609dfde"
+  },
+  "jous_tasks_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "role",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "status",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "projects",
+        "r",
+        "status",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "project_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "status",
+        "character varying(32)"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "b231e92d92110e725fbcdd55ebd1604b3b3b36dd",
+    "source_path": "services/api/migrations/versions/0003_project_tasks_executions.py",
+    "source_statement_sha256": "c18d8ac5e81d8d44cf73cf7e4fa19b3f1ac8a83bf88d962867cc4bdf9328c77e",
+    "table": "tasks",
+    "using_sha256": "e1f10573e90fc33c3cb9c8b730fcea8c00ea199cbe7d62a250c05c61848a9abc",
+    "with_check_sha256": null
+  },
+  "jous_usage_events_economic_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "usage_events",
+        "r",
+        null,
+        null
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_economic_processor"
+    ],
+    "schema": "public",
+    "source_blob": "499b45f425f7496133d43d4de85eb208efbe1adb",
+    "source_path": "services/api/migrations/versions/0009_economic_ledger_core.py",
+    "source_statement_sha256": "27311bfdabfb5c78cdf307bad70e68452d81c0c5f26794bcaeae05c75e10cf74",
+    "table": "usage_events",
+    "using_sha256": "528d23af079c41ef0175518770ae6f3e7eda5554b214018704971b810eb7a21d",
+    "with_check_sha256": null
+  },
+  "jous_usage_events_insert": {
+    "command": "a",
+    "dependencies": [
+      [
+        "public",
+        "executions",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "project_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "task_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "usage",
+        "jsonb"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "usage_status",
+        "text"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "role",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "status",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "organization_memberships",
+        "r",
+        "user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "logical_model_id",
+        "character varying(255)"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "logical_model_version",
+        "integer"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "project_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "selected_route_id",
+        "character varying(255)"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "selected_route_version",
+        "integer"
+      ],
+      [
+        "public",
+        "route_decisions",
+        "r",
+        "task_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "project_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "cached_input_tokens",
+        "bigint"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "execution_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "input_tokens",
+        "bigint"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "logical_model_id",
+        "character varying(255)"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "logical_model_version",
+        "integer"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "output_tokens",
+        "bigint"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "project_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "reasoning_tokens",
+        "bigint"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "route_decision_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "route_id",
+        "character varying(255)"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "route_version",
+        "integer"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "task_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "total_tokens",
+        "bigint"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "usage_status",
+        "character varying(16)"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "2b42e571ac0482dcc265232bbe8dfdfcfc2c87c1",
+    "source_path": "services/api/migrations/versions/0007_usage_events.py",
+    "source_statement_sha256": "79c5ed9595370717e80364d3b5fbb8751053aedc2ad8f437ce0a57d697a62e93",
+    "table": "usage_events",
+    "using_sha256": null,
+    "with_check_sha256": "0042f3337aa96133180c40083bbdf75ff452c85ac2d77aeac4eaa46daa991fb3"
+  },
+  "jous_usage_events_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "executions",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "project_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "executions",
+        "r",
+        "task_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "tasks",
+        "r",
+        "project_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "actor_user_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "dispatch_claim_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "execution_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "project_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "usage_events",
+        "r",
+        "task_id",
+        "uuid"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "2b42e571ac0482dcc265232bbe8dfdfcfc2c87c1",
+    "source_path": "services/api/migrations/versions/0007_usage_events.py",
+    "source_statement_sha256": "8e69a1343fc9c6c0fc02a122833e9a787be6267aaba8b6edf46eab12cee537a5",
+    "table": "usage_events",
+    "using_sha256": "517827b89971e4b24b5ffdbd9cdfd3d45f08ef3fd85937b174447732afea245a",
+    "with_check_sha256": null
+  },
+  "jous_users_guard": {
+    "command": "*",
+    "dependencies": [
+      [
+        "public",
+        "users",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "status",
+        "character varying(32)"
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "status",
+        "character varying(32)"
+      ]
+    ],
+    "permissive": false,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "cae08d9cf548480fb5d064becca1e89ca2dd898b",
+    "source_path": "services/api/migrations/versions/0002_runtime_rls.py",
+    "source_statement_sha256": "a7d2ed2dba46d84b4d0473a5d92a47ca0ae913809994f27e2a19acf6c3ff91e2",
+    "table": "users",
+    "using_sha256": "0a4cde3923261bd871fbe678c5049c608a1e1ca94bb58bb6258492096111e08f",
+    "with_check_sha256": "0a4cde3923261bd871fbe678c5049c608a1e1ca94bb58bb6258492096111e08f"
+  },
+  "jous_users_helper_read": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "users",
+        "r",
+        null,
+        null
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_security_reader"
+    ],
+    "schema": "public",
+    "source_blob": "cae08d9cf548480fb5d064becca1e89ca2dd898b",
+    "source_path": "services/api/migrations/versions/0002_runtime_rls.py",
+    "source_statement_sha256": "d5e72b677177afe0763ab581d47a65ac9c29b4601a94d40d26ea814a67a35a5b",
+    "table": "users",
+    "using_sha256": "528d23af079c41ef0175518770ae6f3e7eda5554b214018704971b810eb7a21d",
+    "with_check_sha256": null
+  },
+  "jous_users_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "users",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "id",
+        "uuid"
+      ],
+      [
+        "public",
+        "users",
+        "r",
+        "status",
+        "character varying(32)"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "cae08d9cf548480fb5d064becca1e89ca2dd898b",
+    "source_path": "services/api/migrations/versions/0002_runtime_rls.py",
+    "source_statement_sha256": "c4c7c78b29ff7bfcadfbc44c83cd7a600b0433527bc2c9c5850572233e394d95",
+    "table": "users",
+    "using_sha256": "0a4cde3923261bd871fbe678c5049c608a1e1ca94bb58bb6258492096111e08f",
+    "with_check_sha256": null
+  },
+  "supplier_funding_authorities_processor_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "supplier_funding_authorities",
+        "r",
+        null,
+        null
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_economic_processor"
+    ],
+    "schema": "public",
+    "source_blob": "499b45f425f7496133d43d4de85eb208efbe1adb",
+    "source_path": "services/api/migrations/versions/0009_economic_ledger_core.py",
+    "source_statement_sha256": "2cbf5d742d72af862dff5686bf7589e314a55d951ba396b00ba650d7b0102e8f",
+    "table": "supplier_funding_authorities",
+    "using_sha256": "528d23af079c41ef0175518770ae6f3e7eda5554b214018704971b810eb7a21d",
+    "with_check_sha256": null
+  },
+  "supplier_funding_authorities_runtime_select": {
+    "command": "r",
+    "dependencies": [
+      [
+        "public",
+        "supplier_funding_authorities",
+        "r",
+        null,
+        null
+      ],
+      [
+        "public",
+        "supplier_funding_authorities",
+        "r",
+        "organization_id",
+        "uuid"
+      ],
+      [
+        "public",
+        "supplier_funding_authorities",
+        "r",
+        "scope",
+        "character varying(24)"
+      ]
+    ],
+    "permissive": true,
+    "roles": [
+      "jous_runtime"
+    ],
+    "schema": "public",
+    "source_blob": "499b45f425f7496133d43d4de85eb208efbe1adb",
+    "source_path": "services/api/migrations/versions/0009_economic_ledger_core.py",
+    "source_statement_sha256": "26d2688e5791a5f6620d1d8a43f087836f067caabfe2bea1a0467eed1f75c8a3",
+    "table": "supplier_funding_authorities",
+    "using_sha256": "f7c1e089579486f343da54cb1ca1a7036fe1aa34410481e488f8eeb782b1b519",
+    "with_check_sha256": null
+  }
+}
+''')
+
 _PG17_POLICY_SOURCE_SHA256 = {
     "jous_customer_price_events_select":
         "3f8791f585958deb856fd960bb76a0e213ffc95e1a7141f091473efceb55286e",
@@ -512,6 +3008,13 @@ _PG17_POLICY_TREE_OID_FIELDS = {
     "collation": ("varcollid", "constcollid", "opcollid", "inputcollid",
                   "funccollid", "casecollid", "resultcollid"),
 }
+_PG17_POLICY_TREE_NODE_TAGS = frozenset({
+    "ALIAS", "ARRAYCOERCEEXPR", "ARRAYEXPR", "BOOLEXPR", "CASEEXPR",
+    "CASETESTEXPR", "CASEWHEN", "COALESCEEXPR", "COERCEVIAIO", "CONST",
+    "DISTINCTEXPR", "FROMEXPR", "FUNCEXPR", "NULLTEST", "OPEXPR", "QUERY",
+    "RANGETBLENTRY", "RANGETBLREF", "RELABELTYPE", "RTEPERMISSIONINFO",
+    "SCALARARRAYOPEXPR", "SUBLINK", "TARGETENTRY", "VAR",
+})
 
 
 def _policy_source_expressions():
@@ -531,6 +3034,9 @@ def _policy_source_expressions():
 def _policy_tree_fingerprint(connection, tree):
     """Fingerprint a PG17 pg_node_tree after resolving catalog OIDs to identities."""
     if not isinstance(tree, str) or not tree:
+        raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+    node_tags = set(re.findall(r"\{([A-Z][A-Z0-9_]*)\b", tree))
+    if not node_tags or not node_tags.issubset(_PG17_POLICY_TREE_NODE_TAGS):
         raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
     oid_fields = {field for fields in _PG17_POLICY_TREE_OID_FIELDS.values() for field in fields}
     values = {field: set(int(value) for value in re.findall(
@@ -615,15 +3121,42 @@ def _normalize_policy_constant_values(tree):
     for match in matches:
         if (match.group("type").startswith("pg_catalog.int4#") and
                 match.group("null") == "false" and match.group("byval") == "true"):
-            values = [int(value) for value in match.group("bytes").split()]
-            if len(values) < 4:
+            values = bytes(int(value) for value in match.group("bytes").split())
+            if len(values) not in {4, 8}:
                 raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
-            int_nodes.append(bytes(values[:4]))
-    byte_orders = [order for order in ("little", "big") if int_nodes and all(
-        int.from_bytes(raw, order, signed=True) in {1, 36} for raw in int_nodes)]
-    if int_nodes and len(byte_orders) != 1:
+            int_nodes.append(values)
+
+    int_byte_orders = {"little", "big"}
+    for raw in int_nodes:
+        if len(raw) == 8:
+            candidates = set()
+            if raw[4:] == bytes(4):
+                candidates.add("little")
+            if raw[:4] == bytes(4):
+                candidates.add("big")
+        else:
+            candidates = {"little", "big"}
+        if not candidates:
+            raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+        int_byte_orders.intersection_update(candidates)
+    if int_nodes and not int_byte_orders:
         raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
-    int_byte_order = byte_orders[0] if byte_orders else None
+
+    def int4_value(raw):
+        """Decode PG17's by-value int4 Datum using padding, not host order."""
+        decoded = set()
+        for order in int_byte_orders:
+            if len(raw) == 8:
+                chunk = raw[:4] if order == "little" else raw[4:]
+                padding = raw[4:] if order == "little" else raw[:4]
+                if padding != bytes(4):
+                    continue
+            else:
+                chunk = raw
+            decoded.add(int.from_bytes(chunk, order, signed=True))
+        if len(decoded) != 1:
+            raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+        return decoded.pop()
 
     def replace(match):
         type_name = match.group("type")
@@ -634,13 +3167,13 @@ def _normalize_policy_constant_values(tree):
         else:
             if match.group("value") == "<>":
                 raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
-            values = [int(value) for value in match.group("bytes").split()]
+            values = bytes(int(value) for value in match.group("bytes").split())
             if type_name.startswith("pg_catalog.bool#") and match.group("byval") == "true":
-                if not values or values[0] not in {0, 1} or any(values[1:]):
+                if len(values) not in {1, 8} or any(value not in {0, 1} for value in values) or sum(values) > 1:
                     raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
-                semantic_value = "TRUE" if values[0] else "FALSE"
+                semantic_value = "TRUE" if any(values) else "FALSE"
             elif type_name.startswith("pg_catalog.int4#") and match.group("byval") == "true":
-                semantic_value = str(int.from_bytes(bytes(values[:4]), int_byte_order, signed=True))
+                semantic_value = str(int4_value(values))
             elif (type_name.startswith(("pg_catalog.text#", "pg_catalog.varchar#")) and
                   match.group("byval") == "false" and match.group("len") == "-1"):
                 raw = bytes(values)
@@ -660,6 +3193,15 @@ def _normalize_policy_constant_values(tree):
             elif (type_name.startswith("pg_catalog.uuid#") and match.group("byval") == "false" and
                   match.group("len") == "16" and len(values) == 16):
                 semantic_value = "UUID_HEX:" + bytes(values).hex()
+            elif (type_name.startswith("pg_catalog.unknown#") and match.group("byval") == "false" and
+                  match.group("len") == "-2" and len(values) == int(match.group("size")) and
+                  values.endswith(b"\x00") and b"\x00" not in values[:-1]):
+                payload = values[:-1]
+                try:
+                    payload.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED") from None
+                semantic_value = "CSTRING_UTF8_HEX:" + payload.hex()
             else:
                 raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
         return (f"{{CONST :consttype <type:{type_name}> :consttypmod {match.group('typmod')} "
@@ -742,6 +3284,88 @@ def _policy_structural_catalog(connection):
             "dependencies": frozenset((d[2], d[3], d[5], d[6]) for d in dependencies[name]),
             "dependency_contract_valid": True,
             "server_version_num": version_num,
+        }
+    return result
+
+
+def _development_0009_policy_structural_catalog(connection):
+    """Certify the complete source-bound 0009 policy inventory on PG17."""
+    version_num = int(connection.execute(text(
+        "SELECT pg_catalog.current_setting('server_version_num')::integer")).scalar_one())
+    contract = _DEVELOPMENT_0009_POLICY_SOURCE_CONTRACT
+    names = set(contract)
+    if version_num // 10000 != 17 or len(names) != 36:
+        raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+
+    # Bind every policy record to the exact repository migration blob. A source
+    # edit cannot silently keep the old expected tree/dependency fingerprints.
+    repository_root = Path(__file__).resolve().parents[3]
+    for item in contract.values():
+        relative = item.get("source_path")
+        blob = item.get("source_blob")
+        statement = item.get("source_statement_sha256")
+        if (not isinstance(relative, str) or not isinstance(blob, str) or
+                not re.fullmatch(r"[0-9a-f]{40}", blob) or
+                not isinstance(statement, str) or not re.fullmatch(r"[0-9a-f]{64}", statement)):
+            raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
+        try:
+            source_bytes = (repository_root / relative).read_bytes().replace(b"\r\n", b"\n")
+        except OSError:
+            raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE") from None
+        git_blob = hashlib.sha1(b"blob " + str(len(source_bytes)).encode("ascii") + b"\0" + source_bytes).hexdigest()
+        if git_blob != blob:
+            raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
+
+    application_tables = sorted({item["table"] for item in contract.values()})
+    policy_rows = connection.execute(text("""SELECT p.oid,p.polname,p.polrelid,p.polcmd::text,
+        p.polpermissive,ARRAY(SELECT r.rolname FROM pg_catalog.unnest(p.polroles) x(oid)
+          JOIN pg_catalog.pg_roles r ON r.oid=x.oid ORDER BY r.rolname),
+        p.polqual::text,p.polwithcheck::text,n.nspname,c.relname,c.relkind::text
+        FROM pg_catalog.pg_policy p JOIN pg_catalog.pg_class c ON c.oid=p.polrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relname=ANY(CAST(:tables AS text[]))
+        ORDER BY p.polname"""), {"tables": application_tables}).all()
+    if len(policy_rows) != len(names) or {row[1] for row in policy_rows} != names:
+        raise DevelopmentMigrationHold("0018_POLICY_IDENTITY_REJECTED")
+
+    result = {}
+    for row in policy_rows:
+        oid, name, relid, command_name, permissive, roles, using, with_check, schema, table, relkind = row
+        expected = contract[name]
+        if (schema != expected["schema"] or table != expected["table"] or relkind != "r" or
+                command_name != expected["command"] or bool(permissive) != expected["permissive"] or
+                tuple(roles) != tuple(expected["roles"])):
+            raise DevelopmentMigrationHold("0018_POLICY_IDENTITY_REJECTED")
+
+        dependency_rows = connection.execute(text("""SELECT n.nspname,c.relname,c.relkind::text,
+            a.attname,CASE WHEN a.attnum IS NULL THEN NULL
+              ELSE pg_catalog.format_type(a.atttypid,a.atttypmod) END
+            FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_class c ON c.oid=d.refobjid
+            JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=d.refobjid
+              AND a.attnum=d.refobjsubid AND NOT a.attisdropped
+            WHERE d.classid='pg_catalog.pg_policy'::pg_catalog.regclass AND d.objid=:oid
+              AND d.refclassid='pg_catalog.pg_class'::pg_catalog.regclass
+            ORDER BY n.nspname,c.relname,d.refobjsubid"""), {"oid": int(oid)}).all()
+        actual_dependencies = sorted(
+            [[dep[0], dep[1], dep[2], dep[3], dep[4]] for dep in dependency_rows],
+            key=lambda item: tuple(value or "" for value in item))
+        if actual_dependencies != expected["dependencies"]:
+            raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+
+        using_sha = _policy_tree_fingerprint(connection, using) if using is not None else None
+        check_sha = _policy_tree_fingerprint(connection, with_check) if with_check is not None else None
+        if using_sha != expected["using_sha256"] or check_sha != expected["with_check_sha256"]:
+            raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+        result[name] = {
+            "schema": schema, "table": table, "command": command_name,
+            "permissive": bool(permissive), "roles": tuple(roles),
+            "using_sha256": using_sha, "with_check_sha256": check_sha,
+            "dependencies": tuple(tuple(dep) for dep in actual_dependencies),
+            "source_path": expected["source_path"],
+            "source_blob": expected["source_blob"],
+            "source_statement_sha256": expected["source_statement_sha256"],
+            "policy_contract_version": _DEVELOPMENT_0009_POLICY_STRUCTURE_VERSION,
         }
     return result
 
