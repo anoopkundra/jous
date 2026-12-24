@@ -30,6 +30,8 @@ from jous_api.development_migration_authority import (
 )
 from run_development_migration import (
     DevelopmentMigrationHold, _catalog_contract, _definition_map_matches, _economic_acl_matches,
+    _DEVELOPMENT_0009_ACL_EXPECTED, _development_0009_acl_comparison,
+    _DEVELOPMENT_0009_POLICY_SOURCE_CONTRACT, _development_0009_policy_scope_matches,
     _published_contract, _role_snapshot_security_valid, _role_state_matches,
     _runtime_price_grants_match,
     _security_reader_price_access_denied,
@@ -290,12 +292,19 @@ class _AsyncConnection:
     def __init__(self):
         self.sync_connection = _SyncConnection()
         self.transaction = None
+        self.lock_result = True
+        self.events = []
 
     async def __aenter__(self): return self
     async def __aexit__(self, *_): return False
 
     async def run_sync(self, fn):
+        self.events.append(("run_sync", getattr(fn, "__name__", "lambda")))
         return fn(self.sync_connection)
+
+    async def scalar(self, statement, params=None):
+        self.events.append(("scalar", str(statement), params))
+        return self.lock_result
 
     async def begin(self):
         self.transaction = _Transaction()
@@ -305,7 +314,7 @@ class _AsyncConnection:
 
 class _Engine:
     def __init__(self):
-        self.connections = [_AsyncConnection(), _AsyncConnection(), _AsyncConnection()]
+        self.connections = [_AsyncConnection(), _AsyncConnection()]
         self.index = 0
         self.disposals = 0
 
@@ -507,11 +516,11 @@ class RunnerTransactionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "offline fake failure"):
                 asyncio.run(execute_operation(engine, self.authority, config_factory=_Config,
                     upgrade_fn=fail, certifier=lambda *a, **k: True))
-        tx = engine.connections[1].transaction
+        tx = engine.connections[0].transaction
         self.assertEqual(calls, ["upgrade"])
         self.assertEqual(tx.rollbacks, 1)
         self.assertEqual(tx.commits, 0)
-        self.assertEqual(engine.index, 2)
+        self.assertEqual(engine.index, 1)
 
     def test_failed_commit_gate_rolls_back_and_postcheck_failure_does_not_downgrade(self):
         engine = _Engine()
@@ -520,8 +529,8 @@ class RunnerTransactionTests(unittest.TestCase):
                 asyncio.run(execute_operation(engine, self.authority, config_factory=_Config,
                     upgrade_fn=lambda *_: None,
                     certifier=lambda *a, **k: (_ for _ in ()).throw(DevelopmentMigrationHold("gate"))))
-        self.assertEqual(engine.connections[1].transaction.rollbacks, 1)
-        self.assertEqual(engine.connections[1].transaction.commits, 0)
+        self.assertEqual(engine.connections[0].transaction.rollbacks, 1)
+        self.assertEqual(engine.connections[0].transaction.commits, 0)
 
         engine = _Engine()
         cert_calls = []
@@ -534,14 +543,79 @@ class RunnerTransactionTests(unittest.TestCase):
             with self.assertRaisesRegex(DevelopmentMigrationHold, "postcommit"):
                 asyncio.run(execute_operation(engine, self.authority, config_factory=_Config,
                     upgrade_fn=lambda *_: None, certifier=certifier))
-        self.assertEqual(engine.connections[1].transaction.commits, 1)
-        self.assertEqual(engine.connections[1].transaction.rollbacks, 0)
+        self.assertEqual(engine.connections[0].transaction.commits, 1)
+        self.assertEqual(engine.connections[0].transaction.rollbacks, 0)
         self.assertEqual(cert_calls, [False, True])
-        self.assertEqual(engine.index, 3)
+        self.assertEqual(engine.index, 2)
         self.assertEqual(engine.disposals, 1)
+
+    def test_transaction_lock_precedes_authoritative_prestate_and_upgrade(self):
+        engine = _Engine()
+        order = []
+        def capture(_connection):
+            order.append("capture")
+            return {"data": {}}
+        def upgrade(_cfg, _revision):
+            order.append("upgrade")
+        with patch("run_development_migration.capture_prestate", side_effect=capture), \
+             patch("run_development_migration._run_alembic_and_certify",
+                   side_effect=lambda *a, **k: order.append("certified-run")):
+            asyncio.run(execute_operation(engine, self.authority, config_factory=_Config,
+                upgrade_fn=upgrade, certifier=lambda *a, **k: True))
+        migration = engine.connections[0]
+        self.assertEqual(order, ["capture", "certified-run"])
+        self.assertEqual(migration.events[0][0], "scalar")
+        self.assertEqual(migration.events[0][2], {"key1": 1246713171, "key2": 1093800969})
+        self.assertEqual(migration.transaction.commits, 1)
+
+    def test_lock_contention_fails_before_capture_or_upgrade(self):
+        engine = _Engine()
+        engine.connections[0].lock_result = False
+        calls = []
+        with patch("run_development_migration.capture_prestate", side_effect=lambda *_: calls.append("capture")), \
+             self.assertRaisesRegex(DevelopmentMigrationHold,
+                                    "DEVELOPMENT_MIGRATION_ALREADY_RUNNING"):
+            asyncio.run(execute_operation(engine, self.authority, config_factory=_Config,
+                upgrade_fn=lambda *_: calls.append("upgrade"), certifier=lambda *a, **k: True))
+        self.assertEqual(calls, [])
+        self.assertEqual(engine.connections[0].transaction.rollbacks, 1)
+        self.assertEqual(engine.index, 1)
 
 
 class MigrationContinuityTests(unittest.TestCase):
+    def test_0009_policy_scope_rejects_missing_and_extra_unrepresented_table_policy(self):
+        contract = _DEVELOPMENT_0009_POLICY_SOURCE_CONTRACT
+        expected = [(item["schema"], item["table"], name)
+                    for name, item in contract.items()]
+        self.assertEqual(len(expected), 36)
+        self.assertTrue(_development_0009_policy_scope_matches(expected))
+        self.assertFalse(_development_0009_policy_scope_matches(expected[:-1]))
+        self.assertFalse(_development_0009_policy_scope_matches(
+            expected + [("public", "otherwise_unrepresented_table", "unexpected_policy")]))
+
+    def test_embedded_0009_acl_contract_exactly_matches_frozen_entry_count(self):
+        self.assertEqual(len(_DEVELOPMENT_0009_ACL_EXPECTED), 379)
+        self.assertEqual(_development_0009_acl_comparison(
+            list(_DEVELOPMENT_0009_ACL_EXPECTED)),
+            {"expected": 379, "observed": 379, "missing": 0,
+             "unexpected": 0, "mutated": 0, "duplicates": 0})
+
+    def test_embedded_0009_acl_contract_rejects_missing_extra_and_mutated_entries(self):
+        expected = list(_DEVELOPMENT_0009_ACL_EXPECTED)
+        missing = _development_0009_acl_comparison(expected[:-1])
+        self.assertEqual(missing["missing"], 1)
+        extra = _development_0009_acl_comparison(expected + [
+            ("TABLE", "public", "unexpected_table", "jous_runtime", "SELECT", False)])
+        self.assertEqual(extra["unexpected"], 1)
+        changed = list(expected)
+        first = changed[0]
+        changed[0] = (*first[:4], "UPDATE" if first[4] != "UPDATE" else "SELECT", first[5])
+        self.assertEqual(_development_0009_acl_comparison(changed)["mutated"], 1)
+        grant_option = list(expected)
+        first = grant_option[0]
+        grant_option[0] = (*first[:5], not first[5])
+        self.assertEqual(_development_0009_acl_comparison(grant_option)["mutated"], 1)
+
     def test_policy_lexing_preserves_expression_structure_and_identity(self):
         normalize = operator_runner._normalize_policy_sql
         self.assertEqual(normalize("A = 'x y'"), normalize("a='x y'"))
@@ -654,6 +728,62 @@ class MigrationContinuityTests(unittest.TestCase):
         candidate_rows.append(tuple(simple_row))
         self.assertFalse(operator_runner._policy_continuity_matches(
             baseline, candidate_rows, delta))
+
+    def test_three_pg17_chain_policies_require_exact_bounded_structural_authority(self):
+        delta = operator_runner._chain_policy_contract()
+        contract = operator_runner._CHAIN_PG17_POLICY_STRUCTURAL_CONTRACT
+        self.assertTrue({
+            ("tasks", "jous_tasks_economic_processor_dispatch_claim_select"),
+            ("route_decisions", "jous_route_decisions_pre_dispatch_economic_select"),
+            ("provider_connections", "jous_provider_connections_select"),
+        }.issubset(set(contract)))
+        self.assertEqual(len(contract), 13)
+        baseline = [("users", "existing", "PERMISSIVE", ["jous_runtime"], "SELECT", "true", None)]
+        post = baseline + list(delta.values())
+        structural = {
+            key: {"using_tree_sha256": item["using_tree_sha256"],
+                  "with_check_tree_sha256": item["with_check_tree_sha256"],
+                  "dependencies_sha256": item["dependencies_sha256"]}
+            for key, item in contract.items()
+        }
+        self.assertTrue(operator_runner._policy_continuity_matches(
+            baseline, post, delta, structural))
+        self.assertFalse(operator_runner._policy_continuity_matches(
+            baseline, post, delta, {}))
+        self.assertFalse(operator_runner._policy_continuity_matches(
+            baseline, post, delta, {**structural, ("tasks", "unexpected"): {}}))
+
+        for key in contract:
+            with self.subTest(policy=key, mutation="tree"):
+                changed = {name: dict(value) for name, value in structural.items()}
+                field = "using_tree_sha256" if changed[key]["using_tree_sha256"] else "with_check_tree_sha256"
+                changed[key][field] = "f" * 64
+                self.assertFalse(operator_runner._policy_continuity_matches(
+                    baseline, post, delta, changed))
+            with self.subTest(policy=key, mutation="dependency"):
+                changed = {name: dict(value) for name, value in structural.items()}
+                changed[key]["dependencies_sha256"] = "f" * 64
+                self.assertFalse(operator_runner._policy_continuity_matches(
+                    baseline, post, delta, changed))
+            with self.subTest(policy=key, mutation="metadata"):
+                altered = list(delta[key])
+                altered[3] = ("PUBLIC",)
+                changed_rows = [row for row in post if tuple(row[:2]) != key] + [tuple(altered)]
+                self.assertFalse(operator_runner._policy_continuity_matches(
+                    baseline, changed_rows, delta, structural))
+
+    def test_chain_policy_structural_contract_is_bound_to_migration_source(self):
+        contract = operator_runner._CHAIN_PG17_POLICY_STRUCTURAL_CONTRACT
+        self.assertEqual(len(contract), 13)
+        for key, item in contract.items():
+            with self.subTest(policy=key):
+                self.assertIn(item["source_path"], operator_runner._CHAIN_PG17_POLICY_SOURCE_BLOBS)
+                for field in ("using_source_sha256", "with_check_source_sha256",
+                              "using_tree_sha256", "with_check_tree_sha256"):
+                    if item[field] is not None:
+                        self.assertRegex(item[field], r"^[0-9a-f]{64}$")
+                self.assertRegex(item["dependencies_sha256"], r"^[0-9a-f]{64}$")
+                self.assertEqual(operator_runner._chain_policy_contract()[key][0:2], key)
 
     def test_exact_policy_delta_and_mutations(self):
         delta = operator_runner._chain_policy_contract()

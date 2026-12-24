@@ -2,6 +2,9 @@
 
 This module is not imported by the API. It never reads a dotenv file and
 accepts no revision arguments: its sealed authority fixes 0009 -> 0018.
+The operator ceremony must pause relevant application writes and prohibit
+other administrative security changes through independent post-commit check;
+the transaction advisory lock coordinates controlled runner instances only.
 """
 import asyncio
 import ast
@@ -31,6 +34,7 @@ from jous_api import migration_transport
 
 _VERSION_SQL = "SELECT version_num FROM public.alembic_version ORDER BY version_num"
 _OPERATOR_ENTRY_ACTIVE = False
+_DEVELOPMENT_MIGRATION_LOCK_KEYS = (1246713171, 1093800969)
 _SAFE_HOLD_CODES = frozenset((
     "0018_COLUMN_CONTRACT_REJECTED", "0018_COLUMN_DEFINITION_REJECTED",
     "0018_CONSTRAINT_DEFINITION_REJECTED", "0018_CONSTRAINT_IDENTITY_REJECTED",
@@ -42,6 +46,8 @@ _SAFE_HOLD_CODES = frozenset((
     "0018_TRIGGER_DEFINITION_REJECTED", "0018_TRIGGER_IDENTITY_REJECTED",
     "ALEMBIC_TRANSACTION_OWNERSHIP_LOST", "ALEMBIC_VERSION_STATE_REJECTED",
     "CALLER_TRANSACTION_REQUIRED", "DEVELOPMENT_DATABASE_IDENTITY_REJECTED",
+    "DEVELOPMENT_ACL_PRESTATE_REJECTED", "DEVELOPMENT_MIGRATION_ALREADY_RUNNING",
+    "DEVELOPMENT_POLICY_PRESTATE_REJECTED",
     "DEVELOPMENT_RLS_PRESTATE_REJECTED", "DEVELOPMENT_ROLE_STATE_REJECTED",
     "DEVELOPMENT_START_REVISION_REJECTED", "DEVELOPMENT_TARGET_IDENTITY_REJECTED",
     "ECONOMIC_PROCESSOR_ALLOWLIST_REJECTED", "MIGRATION_CERTIFICATION_REJECTED",
@@ -140,6 +146,784 @@ _OPTIONAL_PLATFORM_MEMBERSHIP_OPTIONS = {
     ("supabase_realtime_admin", "authenticated"): (False, False, True),
     ("supabase_realtime_admin", "service_role"): (False, False, True),
 }
+
+
+_DEVELOPMENT_0009_ACL_EVIDENCE_SHA256 = "ee5ee0e9755414dc588839b6d263e9f8c3dbd293cf543ced752ef2f069cba673"
+
+_DEVELOPMENT_0009_ACL_CONTRACT_SHA256 = "b4ed18ddded27bd2fc48ad6ec47c118f66c5af2826e92773d8e2b4f07f24f5bf"
+
+_DEVELOPMENT_0009_ACL_SOURCE_BLOBS = {
+
+    "services/api/migrations/versions/0008_usage_event_acl_hardening.py": "b6686b9db5a858e0df65ede6273ea06d437c96a3",
+
+    "services/api/migrations/versions/0009_economic_ledger_core.py": "499b45f425f7496133d43d4de85eb208efbe1adb",
+
+}
+
+# Canonical records: class, schema, object identity, grantee, privilege, grant option.
+
+_DEVELOPMENT_0009_ACL_EXPECTED = (
+
+    ('COLUMN', 'public', 'economic_receipts.actor_user_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.assessment_status', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.calculation_version', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.computed_usage_cost_usd', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.cost_bearer', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.currency', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.dispatch_claim_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.economic_policy_version', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.economic_receipt_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.execution_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.funding_authority_digest', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.funding_authority_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.funding_authority_version', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.gateway_request_fee_usd', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.observed_at', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.organization_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.pricing_snapshot_canonical', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.pricing_snapshot_sha256', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.pricing_version_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.project_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.provider_request_fee_usd', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.provider_usage_cost_usd', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.route_decision_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.source_usage_digest', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.supersedes_receipt_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.task_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.treatment_policy_digest', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'economic_receipts.usage_event_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.actor_user_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.actor_user_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.actor_user_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.credential_authority_ref', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.credential_authority_ref', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.credential_authority_ref', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.dispatch_claim_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.dispatch_claim_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.dispatch_claim_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.error_code', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.error_code', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.finish_reason', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.finish_reason', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.organization_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.organization_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.organization_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.project_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.project_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.project_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.provider_request_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.provider_request_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.provider_response_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.provider_response_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.recorded_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.reported_model_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.reported_model_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.reported_provider_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.reported_provider_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.request_started_at', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.request_started_at', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.request_started_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.response_received_at', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.response_received_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.response_text', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.response_text', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.status', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.status', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.task_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.task_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.task_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.usage', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.usage', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'executions.usage_status', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'executions.usage_status', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'ledger_entries.amount', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'ledger_entries.currency', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'ledger_entries.direction', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'ledger_entries.ledger_account_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'ledger_entries.ledger_transaction_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'ledger_entries.line_number', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'ledger_entries.organization_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'ledger_transactions.currency', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'ledger_transactions.economic_receipt_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'ledger_transactions.ledger_transaction_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'ledger_transactions.organization_id', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'ledger_transactions.posting_purpose', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'ledger_transactions.source_digest', 'jous_economic_processor', 'INSERT', False),
+
+    ('COLUMN', 'public', 'organization_memberships.created_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'organization_memberships.id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'organization_memberships.organization_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'organization_memberships.role', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'organization_memberships.status', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'organization_memberships.updated_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'organization_memberships.user_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'organizations.created_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'organizations.id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'organizations.id', 'jous_security_reader', 'SELECT', False),
+
+    ('COLUMN', 'public', 'organizations.name', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'organizations.name', 'jous_runtime', 'UPDATE', False),
+
+    ('COLUMN', 'public', 'organizations.status', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'organizations.status', 'jous_security_reader', 'SELECT', False),
+
+    ('COLUMN', 'public', 'organizations.updated_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'organizations.updated_at', 'jous_runtime', 'UPDATE', False),
+
+    ('COLUMN', 'public', 'projects.created_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'projects.description', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'projects.description', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'projects.description', 'jous_runtime', 'UPDATE', False),
+
+    ('COLUMN', 'public', 'projects.id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'projects.id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'projects.name', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'projects.name', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'projects.name', 'jous_runtime', 'UPDATE', False),
+
+    ('COLUMN', 'public', 'projects.organization_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'projects.organization_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'projects.status', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'projects.updated_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'projects.updated_at', 'jous_runtime', 'UPDATE', False),
+
+    ('COLUMN', 'public', 'route_decisions.actor_user_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.actor_user_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.actor_user_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.billing_basis', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.billing_basis', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.created_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.currency', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.currency', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.decided_at', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.decided_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.decision_snapshot', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.decision_snapshot', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.decision_version', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.decision_version', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.dispatch_claim_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.dispatch_claim_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.dispatch_claim_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.estimated_cost_usd', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.estimated_cost_usd', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.funding_authority_digest', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.funding_authority_digest', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.funding_authority_digest', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.funding_authority_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.funding_authority_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.funding_authority_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.funding_authority_version', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.funding_authority_version', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.funding_authority_version', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.input_token_bound', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.input_token_bound', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.logical_model_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.logical_model_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.logical_model_version', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.logical_model_version', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.organization_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.organization_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.organization_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.output_allowance', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.output_allowance', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.pricing_version_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.pricing_version_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.pricing_version_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.project_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.project_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.project_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.selected_route_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.selected_route_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.selected_route_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.selected_route_version', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.selected_route_version', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.selected_route_version', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.selector_version', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.selector_version', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.service_tier', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.service_tier', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.snapshot_sha256', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.snapshot_sha256', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.task_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_decisions.task_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'route_decisions.task_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_revocations.pricing_version_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.billing_basis', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.billing_basis', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.created_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.currency', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.currency', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.effective_from', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.effective_from', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.fee_basis_verified', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.fee_basis_verified', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.gateway_fee_applicable', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.gateway_fee_applicable', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.gateway_request_fee_usd', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.gateway_request_fee_usd', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.input_price_per_1m', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.input_price_per_1m', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.output_price_per_1m', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.output_price_per_1m', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.pricing_status', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.pricing_status', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.pricing_version_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.pricing_version_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.provider_fee_applicable', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.provider_fee_applicable', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.provider_request_fee_usd', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.provider_request_fee_usd', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.reviewed_at', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.reviewed_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.route_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.route_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.route_version', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.route_version', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.service_tier', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.service_tier', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.source_evidence_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.source_evidence_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.source_type', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.source_type', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.valid_until', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'route_pricing_versions.valid_until', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.account_owner', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.authority_digest', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.authority_digest', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.authority_version', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.authority_version', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.canonical_evidence', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.cost_bearer', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.credential_authority_ref', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.credential_authority_ref', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.effective_at', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.evidence_reference', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.evidence_type', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.funding_authority_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.funding_authority_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.organization_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.organization_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.route_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.route_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.route_version', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.route_version', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.scope', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.scope', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.supplier_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'supplier_funding_authorities.supplier_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.actor_user_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.actor_user_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.admission_version', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.admission_version', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.client_request_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.client_request_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.context_package', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.context_package', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.context_sha256', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.context_sha256', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.created_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.dispatch_claim_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.dispatch_claim_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.dispatch_deadline_at', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.dispatch_deadline_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.input_token_upper_bound', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.input_token_upper_bound', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.logical_model_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.logical_model_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.organization_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.organization_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.output_allowance', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.output_allowance', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.project_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.project_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.prompt', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.prompt', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.request_parameters', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.request_parameters', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.request_sha256', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.request_sha256', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.safety_margin', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.safety_margin', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.supplier_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.supplier_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.supplier_native_model_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.supplier_native_model_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.template_branch', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.template_branch', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.token_bound_evidence', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.token_bound_evidence', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.token_bound_method', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.token_bound_method', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.tokenizer_manifest_sha256', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.tokenizer_manifest_sha256', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'tasks.underlying_provider', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'tasks.underlying_provider', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.actor_user_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.actor_user_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.actor_user_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.cached_input_tokens', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.cached_input_tokens', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.canonical_payload', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.canonical_payload', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.dispatch_claim_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.dispatch_claim_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.dispatch_claim_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.evidence_sha256', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.evidence_sha256', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.evidence_sha256', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.execution_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.execution_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.execution_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.input_tokens', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.input_tokens', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.input_tokens', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.logical_model_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.logical_model_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.logical_model_version', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.logical_model_version', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.normalizer_version', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.normalizer_version', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.observed_at', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.observed_at', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.observed_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.organization_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.organization_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.organization_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.output_tokens', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.output_tokens', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.output_tokens', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.project_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.project_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.project_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.reasoning_tokens', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.reasoning_tokens', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.recorded_at', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.reported_provider_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.reported_provider_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.route_decision_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.route_decision_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.route_decision_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.route_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.route_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.route_version', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.route_version', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.source_reference', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.source_reference', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.source_revision', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.source_revision', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.source_type', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.source_type', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.supersedes_usage_event_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.supersedes_usage_event_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.supplier_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.supplier_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.supplier_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.task_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.task_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.task_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.total_tokens', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.total_tokens', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.underlying_provider', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.underlying_provider', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.usage_event_id', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.usage_event_id', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.usage_event_id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.usage_status', 'jous_economic_processor', 'SELECT', False),
+
+    ('COLUMN', 'public', 'usage_events.usage_status', 'jous_runtime', 'INSERT', False),
+
+    ('COLUMN', 'public', 'usage_events.usage_status', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'users.auth_issuer', 'jous_security_reader', 'SELECT', False),
+
+    ('COLUMN', 'public', 'users.auth_subject', 'jous_security_reader', 'SELECT', False),
+
+    ('COLUMN', 'public', 'users.id', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'users.id', 'jous_security_reader', 'SELECT', False),
+
+    ('COLUMN', 'public', 'users.status', 'jous_runtime', 'SELECT', False),
+
+    ('COLUMN', 'public', 'users.status', 'jous_security_reader', 'SELECT', False),
+
+    ('FUNCTION', 'jous_security', 'organization_is_active(p_organization_id uuid)', 'jous_runtime', 'EXECUTE', False),
+
+    ('FUNCTION', 'jous_security', 'resolve_user(p_issuer text, p_subject text)', 'jous_runtime', 'EXECUTE', False),
+
+    ('SCHEMA', 'jous_security', '', 'jous_runtime', 'USAGE', False),
+
+    ('SCHEMA', 'jous_security', '', 'jous_security_reader', 'USAGE', False),
+
+    ('TABLE', 'public', 'alembic_version', 'jous_runtime', 'SELECT', False),
+
+    ('TABLE', 'public', 'economic_receipts', 'jous_economic_processor', 'SELECT', False),
+
+    ('TABLE', 'public', 'ledger_accounts', 'jous_economic_processor', 'SELECT', False),
+
+    ('TABLE', 'public', 'ledger_entries', 'jous_economic_processor', 'SELECT', False),
+
+    ('TABLE', 'public', 'ledger_transactions', 'jous_economic_processor', 'SELECT', False),
+
+)
+
 
 
 def _normalize_catalog_sql(value):
@@ -3370,6 +4154,180 @@ def _development_0009_policy_structural_catalog(connection):
     return result
 
 
+def _development_0009_policy_scope_matches(rows, contract=None):
+    expected = _DEVELOPMENT_0009_POLICY_SOURCE_CONTRACT if contract is None else contract
+    observed = {(row[0], row[1], row[2]) for row in rows}
+    wanted = {(item["schema"], item["table"], name) for name, item in expected.items()}
+    return len(rows) == len(wanted) and observed == wanted
+
+
+def _authenticate_development_0009_policies(connection):
+    """Authenticate all frozen 0009 policies and reject extra application policies."""
+    expected = _DEVELOPMENT_0009_POLICY_SOURCE_CONTRACT
+    structures = _development_0009_policy_structural_catalog(connection)
+    if len(structures) != 36 or set(structures) != set(expected):
+        raise DevelopmentMigrationHold("DEVELOPMENT_POLICY_PRESTATE_REJECTED")
+
+    # The structural verifier intentionally scopes its exact expected rows to
+    # tables named by the source contract. Also enumerate the complete public
+    # ordinary application-table scope so an extra policy on another table
+    # cannot coexist with the 36 expected policies.
+    rows = connection.execute(text("""SELECT n.nspname,c.relname,p.polname
+        FROM pg_catalog.pg_policy p
+        JOIN pg_catalog.pg_class c ON c.oid=p.polrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public' AND c.relkind IN ('r','p')
+          AND c.relname NOT IN ('alembic_version','jous_disposable_database_sentinel')
+        ORDER BY n.nspname,c.relname,p.polname""")).all()
+    if len(expected) != 36 or not _development_0009_policy_scope_matches(rows, expected):
+        raise DevelopmentMigrationHold("DEVELOPMENT_POLICY_PRESTATE_REJECTED")
+    return structures
+
+
+def _development_0009_acl_source_valid():
+    """Bind embedded ACL authority to the frozen migration source blobs."""
+    repository_root = Path(__file__).resolve().parents[3]
+    for relative, expected_blob in _DEVELOPMENT_0009_ACL_SOURCE_BLOBS.items():
+        try:
+            source_bytes = (repository_root / relative).read_bytes().replace(b"\r\n", b"\n")
+        except OSError:
+            return False
+        actual_blob = hashlib.sha1(
+            b"blob " + str(len(source_bytes)).encode("ascii") + b"\0" + source_bytes
+        ).hexdigest()
+        if actual_blob != expected_blob:
+            return False
+    return True
+
+
+def _development_0009_acl_contract_digest():
+    records = [
+        {"object_class": item[0], "schema": item[1], "object_identity": item[2],
+         "grantee": item[3], "privilege": item[4], "grant_option": item[5]}
+        for item in _DEVELOPMENT_0009_ACL_EXPECTED
+    ]
+    encoded = json.dumps(records, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _development_0009_acl_comparison(observed):
+    expected = list(_DEVELOPMENT_0009_ACL_EXPECTED)
+    expected_by_identity = {}
+    for item in expected:
+        expected_by_identity.setdefault(item[:4], {})[item[4]] = item[5]
+    observed_by_identity = {}
+    duplicates = 0
+    unexpected = 0
+    mutated = 0
+    for item in observed:
+        if len(item) != 6:
+            unexpected += 1
+            continue
+        identity = tuple(item[:4])
+        privilege = item[4]
+        if privilege in observed_by_identity.setdefault(identity, {}):
+            duplicates += 1
+            continue
+        observed_by_identity[identity][privilege] = item[5]
+    missing = 0
+    for identity in set(expected_by_identity) | set(observed_by_identity):
+        expected_privileges = expected_by_identity.get(identity, {})
+        actual_privileges = observed_by_identity.get(identity, {})
+        if identity not in expected_by_identity:
+            unexpected += len(actual_privileges)
+            continue
+        absent = set(expected_privileges) - set(actual_privileges)
+        extra = set(actual_privileges) - set(expected_privileges)
+        substitutions = min(len(absent), len(extra))
+        mutated += substitutions
+        missing += len(absent) - substitutions
+        unexpected += len(extra) - substitutions
+        mutated += sum(1 for privilege in set(expected_privileges) & set(actual_privileges)
+                       if expected_privileges[privilege] != actual_privileges[privilege])
+    return {"expected": len(expected), "observed": len(observed), "missing": missing,
+            "unexpected": unexpected + duplicates, "mutated": mutated,
+            "duplicates": duplicates}
+
+
+def _authenticate_development_0009_acls(connection):
+    """Compare complete frozen explicit ACL scope and default table privileges."""
+    if (len(_DEVELOPMENT_0009_ACL_EXPECTED) != 379 or
+            _development_0009_acl_contract_digest() != _DEVELOPMENT_0009_ACL_CONTRACT_SHA256 or
+            not _development_0009_acl_source_valid()):
+        raise DevelopmentMigrationHold("DEVELOPMENT_ACL_PRESTATE_REJECTED")
+
+    rows = connection.execute(text("""WITH explicit_acl AS (
+        SELECT 'SCHEMA'::text AS object_class,n.nspname AS schema_name,
+               ''::text AS object_identity,
+               CASE WHEN a.grantee=0 THEN 'PUBLIC' ELSE g.rolname END AS grantee,
+               a.privilege_type,a.is_grantable
+        FROM pg_catalog.pg_namespace n
+        CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) a
+        LEFT JOIN pg_catalog.pg_roles g ON g.oid=a.grantee
+        WHERE n.nspname='jous_security' AND a.grantee<>n.nspowner
+        UNION ALL
+        SELECT 'TABLE',n.nspname,c.relname,
+               CASE WHEN a.grantee=0 THEN 'PUBLIC' ELSE g.rolname END,
+               a.privilege_type,a.is_grantable
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) a
+        LEFT JOIN pg_catalog.pg_roles g ON g.oid=a.grantee
+        WHERE n.nspname IN ('public','jous_security') AND c.relkind='r'
+          AND a.grantee<>c.relowner
+        UNION ALL
+        SELECT 'COLUMN',n.nspname,c.relname||'.'||att.attname,
+               CASE WHEN a.grantee=0 THEN 'PUBLIC' ELSE g.rolname END,
+               a.privilege_type,a.is_grantable
+        FROM pg_catalog.pg_attribute att
+        JOIN pg_catalog.pg_class c ON c.oid=att.attrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        CROSS JOIN LATERAL pg_catalog.aclexplode(att.attacl) a
+        LEFT JOIN pg_catalog.pg_roles g ON g.oid=a.grantee
+        WHERE n.nspname IN ('public','jous_security') AND c.relkind='r'
+          AND att.attnum>0 AND NOT att.attisdropped AND a.grantee<>c.relowner
+        UNION ALL
+        SELECT 'FUNCTION',n.nspname,
+               p.proname||'('||pg_catalog.pg_get_function_identity_arguments(p.oid)||')',
+               CASE WHEN a.grantee=0 THEN 'PUBLIC' ELSE g.rolname END,
+               a.privilege_type,a.is_grantable
+        FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+        CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) a
+        LEFT JOIN pg_catalog.pg_roles g ON g.oid=a.grantee
+        WHERE n.nspname IN ('public','jous_security') AND a.grantee<>p.proowner
+    ) SELECT object_class,schema_name,object_identity,grantee,privilege_type,is_grantable
+      FROM explicit_acl
+      WHERE grantee IN ('PUBLIC','anon','authenticated','service_role',
+                        'jous_runtime','jous_security_reader','jous_economic_processor')
+      ORDER BY object_class,schema_name,object_identity,grantee,privilege_type,is_grantable""")).all()
+    observed = [tuple(row) for row in rows]
+    observed_keys = [tuple(row) for row in observed]
+    comparison = _development_0009_acl_comparison(observed_keys)
+    if (comparison["expected"] != 379 or comparison["observed"] != 379 or
+            comparison["missing"] or comparison["unexpected"] or comparison["mutated"]):
+        raise DevelopmentMigrationHold("DEVELOPMENT_ACL_PRESTATE_REJECTED")
+
+    # 0008 prohibits unsafe global postgres table defaults for platform roles;
+    # 0009 removes all table defaults for the listed roles in public and rejects
+    # any remaining explicit table default ACL there.
+    _require(connection, """SELECT NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_default_acl d
+        CROSS JOIN LATERAL pg_catalog.aclexplode(d.defaclacl) a
+        WHERE d.defaclrole=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname='postgres')
+          AND d.defaclnamespace IN (0,(SELECT oid FROM pg_catalog.pg_namespace WHERE nspname='public'))
+          AND d.defaclobjtype='r'
+          AND a.grantee IN (0,(SELECT oid FROM pg_catalog.pg_roles WHERE rolname='anon'),
+            (SELECT oid FROM pg_catalog.pg_roles WHERE rolname='authenticated'),
+            (SELECT oid FROM pg_catalog.pg_roles WHERE rolname='service_role'),
+            (SELECT oid FROM pg_catalog.pg_roles WHERE rolname='jous_runtime'),
+            (SELECT oid FROM pg_catalog.pg_roles WHERE rolname='jous_security_reader'),
+            (SELECT oid FROM pg_catalog.pg_roles WHERE rolname='jous_economic_processor')))""",
+        code="DEVELOPMENT_ACL_PRESTATE_REJECTED")
+    return len(observed_keys)
+
+
 def _index_predicate_matches(name, actual_catalog_predicate, expected_source_predicate):
     """Keep the two observed PG17 partial-index renderings finite and bound."""
     authorized = _PG17_PARTIAL_INDEX_PREDICATE_PAIRS.get(name)
@@ -3988,6 +4946,197 @@ _CHAIN_UUID_POLICY_FIELDS = frozenset({
     (("customer_commercial_price_events", "jous_customer_price_events_select"), "USING"),
 })
 
+# PostgreSQL 17's pg_policies deparser adds implicit casts and rewrites
+# expression syntax for these exact migration-authored policies.  Bind their
+# complete PG17 structures and stable relation/column dependency sets to the
+# source migrations; keep the existing lexical path for policies whose stored
+# trees do not need this bounded authority.
+_CHAIN_PG17_POLICY_SOURCE_BLOBS = {
+    "services/api/migrations/versions/0011_pre_dispatch_economic_authority.py":
+        "44ed1a79b9d22ce31b95539355dd4aed18deddcb",
+    "services/api/migrations/versions/0012_provider_connections.py":
+        "db1c62ffa4851910229fb3dd8e437f54e45c2c49",
+    "services/api/migrations/versions/0015_openai_data_transmission.py":
+        "8a250ff1ed36e523d80c77aad3b4f5ec5bcf3daf",
+    "services/api/migrations/versions/0016_customer_direct_reference_pricing.py":
+        "e6735133f491caaf73a0f41a000d922df0d85d59",
+    "services/api/migrations/versions/0018_customer_commercial_price_authority.py":
+        "b75dc21185a6820caf2f414131545b61685ba183",
+}
+_CHAIN_PG17_POLICY_STRUCTURAL_CONTRACT = {
+    ("tasks", "jous_tasks_economic_processor_dispatch_claim_select"): {
+        "source_path": "services/api/migrations/versions/0011_pre_dispatch_economic_authority.py",
+        "using_source_sha256": "39d4828008cc461e4ba8bde1f815a717d7c905ed2352ccf283991c91a526c391",
+        "with_check_source_sha256": None,
+        "using_tree_sha256": "317ee82c9c9ee62838a3ee8acb20b9ec87a083241d765e49a8fc4d94eff6b59c",
+        "with_check_tree_sha256": None,
+        "dependencies_sha256": "7d0182389e85c54f3a2c0481835fccaa583001a5d9d8a1b483961eb49ed55e3a",
+    },
+    ("route_decisions", "jous_route_decisions_pre_dispatch_economic_select"): {
+        "source_path": "services/api/migrations/versions/0011_pre_dispatch_economic_authority.py",
+        "using_source_sha256": "a307218ea2b34bb8e5a00c01fd8f9a4b889b527151a0f01aaf0328303bfbace7",
+        "with_check_source_sha256": None,
+        "using_tree_sha256": "e42ca647ab681f482a2f848c22edee669199f569980ca956be92eaf1e34761de",
+        "with_check_tree_sha256": None,
+        "dependencies_sha256": "a17bfe7fb9bbf49c143d541727bd7eb0033b9ed643ebe92844ac5a71c55ec39f",
+    },
+    ("provider_connections", "jous_provider_connections_select"): {
+        "source_path": "services/api/migrations/versions/0012_provider_connections.py",
+        "using_source_sha256": "f15ec64b081c849c2e014db39fed08bc230656b61c25d2d6c700a84618b28cc2",
+        "with_check_source_sha256": None,
+        "using_tree_sha256": "40a3f03879c58bcab0ed6ea709fe8c010d6fe4779d0bac4736281b48f16dfa47",
+        "with_check_tree_sha256": None,
+        "dependencies_sha256": "a146ff624d12b9431d43d7d2b89255c515c927fddb07e2667772a35c34aba1af",
+    },
+    ("provider_connections", "jous_provider_connections_insert"): {
+        "source_path": "services/api/migrations/versions/0012_provider_connections.py",
+        "using_source_sha256": None,
+        "with_check_source_sha256": "cfc8b47ce87112c860e3a703f174aea77cb139b57f6fcbe58ba1d5a1693456e1",
+        "using_tree_sha256": None,
+        "with_check_tree_sha256": "f6bc712252f09ca7f3b6c3da1faf8540abcb2b70ef0b8d8319841e96e5ceddd9",
+        "dependencies_sha256": "58e569f20f845dbae15ff25856edc3cfb4e30d8b56d83e74ff6b0517b11e17a1",
+    },
+    ("provider_connections", "jous_provider_connections_update"): {
+        "source_path": "services/api/migrations/versions/0012_provider_connections.py",
+        "using_source_sha256": "bf71b00acfad7762cedd4af6f749b819954211bc0c4926d9ee4da10333c98c50",
+        "with_check_source_sha256": "bf71b00acfad7762cedd4af6f749b819954211bc0c4926d9ee4da10333c98c50",
+        "using_tree_sha256": "b1c3224af3d8d0205b9bb7124e8c2ad3bcce9bf12f98afe1a9ce0dfb36510c5d",
+        "with_check_tree_sha256": "b1c3224af3d8d0205b9bb7124e8c2ad3bcce9bf12f98afe1a9ce0dfb36510c5d",
+        "dependencies_sha256": "7b21b1d6a95363540535f64090f988738339ea9f60a4277bb1b69895b2d01431",
+    },
+    ("provider_connection_events", "jous_provider_connection_events_insert"): {
+        "source_path": "services/api/migrations/versions/0012_provider_connections.py",
+        "using_source_sha256": None,
+        "with_check_source_sha256": "f72d9db2de491c9005f1ccfb665104069b47ef983a202fbf0961bea82bcff30d",
+        "using_tree_sha256": None,
+        "with_check_tree_sha256": "c0e4ea41dea686393859268374ff100c6c8876a463e73e4b99eb5f1548a2224b",
+        "dependencies_sha256": "94b9b2fbda624a4d3789abfd7dd82f4e7a20bff14eb652de32e6daca5e913a9e",
+    },
+    ("provider_data_transmission_authorizations", "jous_provider_transmission_select"): {
+        "source_path": "services/api/migrations/versions/0015_openai_data_transmission.py",
+        "using_source_sha256": "015682adc01a58e0692f8cefe92ca109972f298ac4bbce9d6f0031637d577403",
+        "with_check_source_sha256": None,
+        "using_tree_sha256": "40a3f03879c58bcab0ed6ea709fe8c010d6fe4779d0bac4736281b48f16dfa47",
+        "with_check_tree_sha256": None,
+        "dependencies_sha256": "3fa4f14354591e1450d938524ea7eb07fdd6d25b33cc045a306fdbcfbc66ac63",
+    },
+    ("provider_data_transmission_authorizations", "jous_provider_transmission_insert"): {
+        "source_path": "services/api/migrations/versions/0015_openai_data_transmission.py",
+        "using_source_sha256": None,
+        "with_check_source_sha256": "e494dd851e3b2568503a3b409ffe79d1abcb5411f9c151f1c5656cec7686d065",
+        "using_tree_sha256": None,
+        "with_check_tree_sha256": "c2161117de65db6f23c76bf9ac2a46607ef6f9ae80bf90d9fdfa5c534b5662c7",
+        "dependencies_sha256": "e8f3b8a140ade8e38c41b453c07cd02573130288a84b2708a4c514ffcb4b8d80",
+    },
+    ("provider_data_transmission_authorizations", "jous_provider_transmission_revoke"): {
+        "source_path": "services/api/migrations/versions/0015_openai_data_transmission.py",
+        "using_source_sha256": "c444e9479f4e7710e1e957dedcf7ea75d125ea034dcdc8717627dd4dea5c9411",
+        "with_check_source_sha256": "a9743526a805becf44f059a8c80eb7bf6554870294cd06b7d4530f499f71cf07",
+        "using_tree_sha256": "d331a4c5c1992a3f08cae9e493f1e674c6a1dcc7ed1882503e05c7df89b629f2",
+        "with_check_tree_sha256": "47302c1705704fbc467cb44635f4d501c2fc7d47e48ee9d96917bba9b8fc946d",
+        "dependencies_sha256": "70e59370d4f2aaa9f9256cad5652ceccb9c61ea08b4f645313db6ffb425eda26",
+    },
+    ("provider_connections", "jous_provider_connections_processor_select"): {
+        "source_path": "services/api/migrations/versions/0016_customer_direct_reference_pricing.py",
+        "using_source_sha256": "8f873eafdad35c35c0b46f08d961ff1037a9df19b86afc04a1d58077bd7f1243",
+        "with_check_source_sha256": None,
+        "using_tree_sha256": "86bc6b6784cfa63d6a8cc90d41a466ae62fe8c2852362e8259cbbaef45fef77e",
+        "with_check_tree_sha256": None,
+        "dependencies_sha256": "1efecc6193bfb568520fa7a9420f52cc0d82c2f556805ed77c63b1c56f262607",
+    },
+    ("provider_data_transmission_authorizations", "jous_provider_transmission_processor_select"): {
+        "source_path": "services/api/migrations/versions/0016_customer_direct_reference_pricing.py",
+        "using_source_sha256": "8f873eafdad35c35c0b46f08d961ff1037a9df19b86afc04a1d58077bd7f1243",
+        "with_check_source_sha256": None,
+        "using_tree_sha256": "86bc6b6784cfa63d6a8cc90d41a466ae62fe8c2852362e8259cbbaef45fef77e",
+        "with_check_tree_sha256": None,
+        "dependencies_sha256": "ac4beb480e9ec1411bf9ce7c14416ff45f623957e89898b57fe820c904079423",
+    },
+    ("customer_commercial_price_versions", "jous_customer_price_select"): {
+        "source_path": "services/api/migrations/versions/0018_customer_commercial_price_authority.py",
+        "using_source_sha256": "e2c1f912df88c74fa1f0c82b5a12fe7ac98abb18fb052b94c3f50cb4bd74df70",
+        "with_check_source_sha256": None,
+        "using_tree_sha256": "662c0964f79c8e52482cfeb09c48079c3c8f55e07517a3a410df4ec996ae9922",
+        "with_check_tree_sha256": None,
+        "dependencies_sha256": "5f13eb37733ae82a8f4b7d1138c7ffd63b2aaf95c3e3c51b9110e153e9d37ec6",
+    },
+    ("customer_commercial_price_events", "jous_customer_price_events_select"): {
+        "source_path": "services/api/migrations/versions/0018_customer_commercial_price_authority.py",
+        "using_source_sha256": "3f8791f585958deb856fd960bb76a0e213ffc95e1a7141f091473efceb55286e",
+        "with_check_source_sha256": None,
+        "using_tree_sha256": "f32524e50cd581cc7d9d3e5675d8d9b88fca67e26fa40cd7c5a511c10e3f7993",
+        "with_check_tree_sha256": None,
+        "dependencies_sha256": "6277a48c65c41bf208c473a528799fea806e0d80d2f041fe38ac3d26f4b6c7b7",
+    },
+}
+
+
+def _chain_policy_structural_catalog(connection):
+    """Return strict PG17 fingerprints and stable dependencies for source policies."""
+    version_num = int(connection.execute(text(
+        "SELECT pg_catalog.current_setting('server_version_num')::integer")).scalar_one())
+    if version_num // 10000 != 17:
+        raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+    source_contract = _chain_policy_contract()
+    repository_root = Path(__file__).resolve().parents[3]
+    result = {}
+    for source_path, expected_blob in _CHAIN_PG17_POLICY_SOURCE_BLOBS.items():
+        try:
+            source_bytes = (repository_root / source_path).read_bytes().replace(b"\r\n", b"\n")
+        except OSError:
+            raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE") from None
+        actual_blob = hashlib.sha1(
+            b"blob " + str(len(source_bytes)).encode("ascii") + b"\0" + source_bytes
+        ).hexdigest()
+        if actual_blob != expected_blob:
+            raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
+    for key, expected in _CHAIN_PG17_POLICY_STRUCTURAL_CONTRACT.items():
+        source = source_contract.get(key)
+        if source is None:
+            raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
+        if expected["source_path"] not in _CHAIN_PG17_POLICY_SOURCE_BLOBS:
+            raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
+        using_source_sha256 = None if source[5] is None else hashlib.sha256(source[5].encode("utf-8")).hexdigest()
+        check_source_sha256 = None if source[6] is None else hashlib.sha256(source[6].encode("utf-8")).hexdigest()
+        if (using_source_sha256 != expected["using_source_sha256"] or
+                check_source_sha256 != expected["with_check_source_sha256"]):
+            raise DevelopmentMigrationHold("PUBLISHED_MIGRATION_CONTRACT_INCOMPLETE")
+        row = connection.execute(text("""SELECT p.polqual::text,p.polwithcheck::text
+            FROM pg_catalog.pg_policy p JOIN pg_catalog.pg_class c ON c.oid=p.polrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            WHERE n.nspname='public' AND c.relname=:table AND p.polname=:policy"""),
+            {"table": key[0], "policy": key[1]}).all()
+        if len(row) != 1:
+            raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+        dependency_rows = connection.execute(text("""SELECT n.nspname,c.relname,
+            a.attname,CASE WHEN a.attnum IS NULL THEN NULL
+              ELSE pg_catalog.format_type(a.atttypid,a.atttypmod) END
+            FROM pg_catalog.pg_policy p JOIN pg_catalog.pg_depend d
+              ON d.classid='pg_catalog.pg_policy'::pg_catalog.regclass AND d.objid=p.oid
+             AND d.refclassid='pg_catalog.pg_class'::pg_catalog.regclass
+            JOIN pg_catalog.pg_class c ON c.oid=d.refobjid
+            JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=d.refobjid
+              AND a.attnum=d.refobjsubid AND NOT a.attisdropped
+            WHERE p.polname=:policy ORDER BY n.nspname,c.relname,d.refobjsubid"""),
+            {"policy": key[1]}).all()
+        dependencies = sorted(
+            [[item[0], item[1], item[2], item[3]] for item in dependency_rows],
+            key=lambda item: tuple(value or "" for value in item))
+        dependency_bytes = json.dumps(
+            dependencies, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        dependencies_sha256 = hashlib.sha256(dependency_bytes).hexdigest()
+        using_fingerprint = None if row[0][0] is None else _policy_tree_fingerprint(connection, row[0][0])
+        check_fingerprint = None if row[0][1] is None else _policy_tree_fingerprint(connection, row[0][1])
+        if (dependencies_sha256 != expected["dependencies_sha256"] or
+                using_fingerprint != expected["using_tree_sha256"] or
+                check_fingerprint != expected["with_check_tree_sha256"]):
+            raise DevelopmentMigrationHold("0018_POLICY_DEFINITION_REJECTED")
+        result[key] = {"using_tree_sha256": using_fingerprint,
+                       "with_check_tree_sha256": check_fingerprint,
+                       "dependencies_sha256": dependencies_sha256}
+    return result
+
 
 def _policy_uuid_catalog_variants(policy_key, field, expression):
     """Return source plus finite UUID deparse variants for this exact field."""
@@ -4232,7 +5381,7 @@ def _catalog_acl_continuity_matches(baseline, actual, new_acl):
             after == before | additions | new_acl)
 
 
-def _policy_continuity_matches(baseline, actual, expected_delta):
+def _policy_continuity_matches(baseline, actual, expected_delta, structural_actual=None):
     def metadata(row):
         table, name, permissive, roles, operation, using, check = row
         return (table, name, permissive, tuple(roles), operation)
@@ -4243,6 +5392,10 @@ def _policy_continuity_matches(baseline, actual, expected_delta):
     try:
         before = {tuple(row[:2]): row for row in baseline}
         after = {tuple(row[:2]): row for row in actual}
+        if (structural_actual is not None and
+                (not isinstance(structural_actual, dict) or
+                 set(structural_actual) != set(_CHAIN_PG17_POLICY_STRUCTURAL_CONTRACT))):
+            return False
         if (len(before) != len(baseline) or len(after) != len(actual) or
                 set(before).intersection(expected_delta) or
                 set(after) != set(before) | set(expected_delta)):
@@ -4259,6 +5412,15 @@ def _policy_continuity_matches(baseline, actual, expected_delta):
             found = after[key]
             if metadata(expected) != metadata(found):
                 return False
+            if structural_actual is not None and key in _CHAIN_PG17_POLICY_STRUCTURAL_CONTRACT:
+                structural = structural_actual.get(key)
+                contract = _CHAIN_PG17_POLICY_STRUCTURAL_CONTRACT[key]
+                if (not isinstance(structural, dict) or
+                        structural.get("using_tree_sha256") != contract["using_tree_sha256"] or
+                        structural.get("with_check_tree_sha256") != contract["with_check_tree_sha256"] or
+                        structural.get("dependencies_sha256") != contract["dependencies_sha256"]):
+                    return False
+                continue
             for field, index in (("USING", 5), ("WITH_CHECK", 6)):
                 allowed = _policy_uuid_catalog_variants(key, field, expected[index])
                 if _policy_sql_tokens(found[index]) not in allowed:
@@ -4280,6 +5442,10 @@ def _rls_policy_snapshot(connection):
 
 
 def capture_prestate(connection):
+    # Migration revisions pin this transaction to pg_catalog. Capture policy
+    # deparsing under the same path so PostgreSQL's search_path-dependent
+    # rendering cannot masquerade as a policy mutation at precommit.
+    connection.execute(text("SET LOCAL search_path = pg_catalog"))
     identity = connection.execute(text(
         "SELECT current_database(), current_user, pg_catalog.current_setting('server_encoding')"
     )).one()
@@ -4296,9 +5462,13 @@ def capture_prestate(connection):
                        ("jous_disposable_database_sentinel", "alembic_version")]
     if not application_rls or any(not row[1] or not row[2] for row in application_rls):
         raise DevelopmentMigrationHold("DEVELOPMENT_RLS_PRESTATE_REJECTED")
+    policy_structures = _authenticate_development_0009_policies(connection)
+    authenticated_acl_count = _authenticate_development_0009_acls(connection)
     data = _data_snapshot(connection)
     return {"revision": revision, "data": data,
             "roles": roles,
+            "policy_structures": policy_structures,
+            "authenticated_acl_count": authenticated_acl_count,
             "security": _security_snapshot(connection),
             "catalog_acl": _catalog_acl_snapshot(connection, data),
             "catalog_owner_acl": _catalog_owner_acl_snapshot(connection, data),
@@ -4312,6 +5482,9 @@ def _require(connection, sql, params=None, code="MIGRATION_CERTIFICATION_REJECTE
 
 def certify_release(connection, *, baseline, independent=False):
     """Fail-closed 0018 commit/post-commit gate; returns only a small evidence map."""
+    # Policy catalog deparsing must use the same stable path during
+    # transaction-time and independent post-commit certification.
+    connection.execute(text("SET LOCAL search_path = pg_catalog"))
     versions = list(connection.execute(text(_VERSION_SQL)).scalars())
     if versions != [TARGET_REVISION]:
         raise DevelopmentMigrationHold("POST_MIGRATION_REVISION_REJECTED")
@@ -4433,7 +5606,7 @@ def certify_release(connection, *, baseline, independent=False):
         'public.usage_events','cached_input_tokens','SELECT')
         AND NOT pg_catalog.has_table_privilege('jous_economic_processor',
         'public.usage_events','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-        AND (SELECT array_agg(column_name ORDER BY column_name)=CAST(:economic_columns AS text[])
+        AND (SELECT array_agg(column_name::text ORDER BY column_name::text)=CAST(:economic_columns AS text[])
           FROM information_schema.column_privileges
           WHERE table_schema='public' AND table_name='usage_events'
             AND grantee='jous_economic_processor' AND privilege_type='SELECT')
@@ -4498,7 +5671,10 @@ def certify_release(connection, *, baseline, independent=False):
     if not _role_state_matches(_role_snapshot(connection), baseline["roles"]):
         raise DevelopmentMigrationHold("PREREQUISITE_ROLE_STATE_CHANGED")
     old_tables = list(baseline["data"])
-    security_post = _security_snapshot(connection, tables=old_tables)
+    # Keep migration metadata ACLs in the same continuity comparison.  The
+    # prestate snapshot includes alembic_version even though it is excluded
+    # from application-data hashing.
+    security_post = _security_snapshot(connection, tables=[*old_tables, "alembic_version"])
     if not _preexisting_grants_match(baseline["security"], security_post):
         raise DevelopmentMigrationHold("PREEXISTING_GRANTS_CHANGED")
     _require(connection, """SELECT count(*)=7 AND pg_catalog.bool_and(
@@ -4537,13 +5713,14 @@ def certify_release(connection, *, baseline, independent=False):
     rls_post = _rls_policy_snapshot(connection)
     if not _rls_continuity_matches(baseline["rls_policies"]["rls"], rls_post["rls"]):
         raise DevelopmentMigrationHold("PREEXISTING_RLS_CHANGED")
-    if not _policy_continuity_matches(baseline["rls_policies"]["policies"],
-                                      rls_post["policies"], _chain_policy_contract()):
+    if not _policy_continuity_matches(
+            baseline["rls_policies"]["policies"], rls_post["policies"],
+            _chain_policy_contract(), _chain_policy_structural_catalog(connection)):
         raise DevelopmentMigrationHold("PREEXISTING_POLICIES_CHANGED")
     _require(connection, """SELECT count(*)=2 FROM pg_catalog.pg_policies
         WHERE schemaname='public' AND tablename=ANY(CAST(:tables AS text[]))
           AND policyname=ANY(CAST(:policies AS text[])) AND cmd='SELECT'
-          AND roles=ARRAY['jous_runtime'] AND permissive='PERMISSIVE'
+          AND roles=ARRAY['jous_runtime'::name] AND permissive='PERMISSIVE'
           AND qual IS NOT NULL AND with_check IS NULL AND
         (SELECT count(*)=2 FROM pg_catalog.pg_policies WHERE schemaname='public'
           AND tablename=ANY(CAST(:tables AS text[])))""",
@@ -4614,18 +5791,27 @@ def _run_alembic_and_certify(sync_connection, *, authority, config_factory,
 
 async def execute_operation(engine, authority, *, config_factory=None, upgrade_fn=None,
                             certifier=certify_release):
-    """Execute one operation with caller-owned transaction and fresh post-check checkout."""
+    """Authenticate prestate under an exclusive runner lock, migrate, and post-check."""
     validate_authority(authority, environment="development", command="upgrade",
                        target=TARGET_REVISION, current_revision=START_REVISION)
     config_factory = config_factory or (lambda: Config(str(Path(__file__).resolve().parents[1] / "alembic.ini")))
     upgrade_fn = upgrade_fn or command.upgrade
-    async with engine.connect() as preflight:
-        baseline = await preflight.run_sync(capture_prestate)
     async with engine.connect() as migration:
         if migration.sync_connection.in_transaction():
             raise DevelopmentMigrationHold("MIGRATION_CONNECTION_NOT_FRESH")
         transaction = await migration.begin()
         try:
+            try:
+                acquired = await migration.scalar(text(
+                    "SELECT pg_catalog.pg_try_advisory_xact_lock(:key1, :key2)"),
+                    {"key1": _DEVELOPMENT_MIGRATION_LOCK_KEYS[0],
+                     "key2": _DEVELOPMENT_MIGRATION_LOCK_KEYS[1]})
+            except Exception:
+                raise DevelopmentMigrationHold(
+                    "DEVELOPMENT_MIGRATION_ALREADY_RUNNING") from None
+            if acquired is not True:
+                raise DevelopmentMigrationHold("DEVELOPMENT_MIGRATION_ALREADY_RUNNING")
+            baseline = await migration.run_sync(capture_prestate)
             await migration.run_sync(lambda conn: _run_alembic_and_certify(
                 conn, authority=authority, config_factory=config_factory,
                 upgrade_fn=upgrade_fn, baseline=baseline, certifier=certifier))
