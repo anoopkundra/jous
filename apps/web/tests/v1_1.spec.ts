@@ -21,6 +21,10 @@ let abortedAuth = 0;
 let auth: http.Server; let api: http.Server; let web: ChildProcess;
 let projects: { id: string; name: string; description: string | null; status: string; created_at: string; updated_at: string }[] = [];
 let providerConnections: { id: string; provider_id: "openai"; authorization_type: "API_KEY"; status: "ACTIVE" | "REVOKED"; validation_status: "NOT_VALIDATED"; credential_version: number; display_label: string | null; created_at: string; updated_at: string; last_validated_at: null; revoked_at: string | null }[] = [];
+type TransmissionFixture = { id: string; connection_id: string; provider_id: "openai"; authorization_version: number; purposes: ("OPENAI_INPUT_COUNT" | "OPENAI_RESPONSES_EXECUTION")[]; policy_version: string; created_at: string; revoked_at: string | null };
+let transmissionAuthorizations: TransmissionFixture[] = [];
+const connectionFixtureId = "55555555-5555-4555-8555-555555555555";
+const authorizationFixtureId = "66666666-6666-4666-8666-666666666666";
 type EconomicsFixture = { project_id: string; task_count: number; execution_count: number; usage_status: 'AVAILABLE' | 'PARTIAL' | 'UNAVAILABLE'; usage_event_count: number; input_tokens: number | null; output_tokens: number | null; total_tokens: number | null; economic_status: 'NO_EXECUTION' | 'NO_EVIDENCE' | 'INCOMPLETE' | 'UNAVAILABLE' | 'MISSING_PRICING' | 'COMPUTED' | 'PARTIAL'; computed_cost_usd: string | null; cost_bearer: 'JOUS_BORNE' | 'CUSTOMER_DIRECT' | null; receipt_count: number; executed_supply: { logical_model_id: string; supplier_id: string; underlying_provider: string; reported_provider_id: string | null; route_id: string | null; execution_count: number }[] };
 let economics: EconomicsFixture;
 type OverviewFixture = { project_count: number; projects_truncated: boolean; task_count: number; tasks_truncated: boolean; execution_count: number; executions_truncated: boolean; usage_status: 'AVAILABLE' | 'PARTIAL' | 'UNAVAILABLE'; input_tokens: number | null; output_tokens: number | null; total_tokens: number | null; economic_status: 'NO_EXECUTION' | 'NO_EVIDENCE' | 'INCOMPLETE' | 'UNAVAILABLE' | 'COMPUTED' | 'PARTIAL'; computed_cost_usd: string | null; cost_bearer: 'JOUS_BORNE' | 'CUSTOMER_DIRECT' | null; evidence_truncated: boolean; models_truncated: boolean; providers_truncated: boolean; model_mix: { logical_model_id: string; execution_count: number }[]; provider_mix: { supplier_id: string; underlying_provider: string; reported_provider_id: string | null; execution_count: number }[]; recent_projects: { project_id: string; project_name: string; created_at: string }[] };
@@ -61,8 +65,9 @@ test.beforeAll(async () => {
   });
   api = http.createServer(async (req, res) => {
     let body = ""; for await (const chunk of req) body += chunk;
-    const observedBody = req.url?.startsWith("/api/providers/openai/connections") && body
-      ? JSON.stringify({ ...JSON.parse(body), credential: "[REDACTED]" }) : body;
+    const parsedBody = body && req.url?.startsWith("/api/providers/openai/connections") ? JSON.parse(body) as Record<string, unknown> : null;
+    const observedBody = parsedBody && Object.hasOwn(parsedBody, "credential")
+      ? JSON.stringify({ ...parsedBody, credential: "[REDACTED]" }) : body;
     observations.push({ method: req.method!, url: req.url!, headers: req.headers, body: observedBody });
     if (!req.headers.authorization?.startsWith("Bearer ey")) return json(res, 401, {});
     if (rejectIdentity) return json(res, 401, { error: { message: "internal_fixture_unmapped_disabled" } });
@@ -70,6 +75,26 @@ test.beforeAll(async () => {
     if (req.url === "/api/projects/" + projectId + "/economics" && req.method === "GET") return json(res, 200, economics);
     if (req.url === "/api/overview" && req.method === "GET") return json(res, 200, overview);
     if (req.url === "/api/providers/openai/connections" && req.method === "GET") return json(res, 200, { connections: providerConnections });
+    const authorizationList = req.url?.match(/^\/api\/providers\/openai\/connections\/([0-9a-f-]+)\/transmission-authorizations$/);
+    if (authorizationList && req.method === "GET") {
+      if (!providerConnections.some((item) => item.id === authorizationList[1])) return json(res, 404, {});
+      return json(res, 200, { authorizations: transmissionAuthorizations.filter((item) => item.connection_id === authorizationList[1]) });
+    }
+    if (authorizationList && req.method === "POST") {
+      if (!providerConnections.some((item) => item.id === authorizationList[1] && item.status === "ACTIVE")) return json(res, 404, {});
+      const data = JSON.parse(body) as { purposes: TransmissionFixture["purposes"] };
+      const stamp = new Date().toISOString();
+      transmissionAuthorizations = transmissionAuthorizations.map((item) => item.connection_id === authorizationList[1] && item.revoked_at === null ? { ...item, revoked_at: stamp } : item);
+      const result: TransmissionFixture = { id: authorizationFixtureId, connection_id: authorizationList[1], provider_id: "openai", authorization_version: transmissionAuthorizations.length + 1, purposes: data.purposes, policy_version: "jous.openai.data-transmission.v1", created_at: stamp, revoked_at: null };
+      transmissionAuthorizations = [result, ...transmissionAuthorizations]; return json(res, 201, result);
+    }
+    const authorizationRevoke = req.url?.match(/^\/api\/providers\/openai\/connections\/transmission-authorizations\/([0-9a-f-]+)\/revoke$/);
+    if (authorizationRevoke && req.method === "POST") {
+      const found = transmissionAuthorizations.find((item) => item.id === authorizationRevoke[1]);
+      if (!found) return json(res, 404, {});
+      const result = { ...found, revoked_at: new Date().toISOString() };
+      transmissionAuthorizations = transmissionAuthorizations.map((item) => item.id === result.id ? result : item); return json(res, 200, result);
+    }
     if (req.url === "/api/providers/openai/connections" && req.method === "POST") {
       const data = JSON.parse(body); const stamp = new Date().toISOString();
       const value = { id: "55555555-5555-4555-8555-555555555555", provider_id: "openai" as const,
@@ -132,7 +157,7 @@ test.afterAll(async () => {
   }
   await Promise.all([auth, api].filter(Boolean).map((s) => new Promise<void>((resolve) => { s.close(() => resolve()); s.closeAllConnections(); })));
 });
-test.beforeEach(async ({ page }) => { projects = []; providerConnections = []; observations = []; rejectIdentity = false; stalledAuth = ""; authRequests = []; abortedAuth = 0;
+test.beforeEach(async ({ page }) => { projects = []; providerConnections = []; transmissionAuthorizations = []; observations = []; rejectIdentity = false; stalledAuth = ""; authRequests = []; abortedAuth = 0;
   economics = { project_id: projectId, task_count: 0, execution_count: 0, usage_status: 'UNAVAILABLE', usage_event_count: 0, input_tokens: null, output_tokens: null, total_tokens: null, economic_status: 'NO_EXECUTION', computed_cost_usd: null, cost_bearer: null, receipt_count: 0, executed_supply: [] };
   overview = { project_count: 0, projects_truncated: false, task_count: 0, tasks_truncated: false, execution_count: 0, executions_truncated: false, usage_status: 'UNAVAILABLE', input_tokens: null, output_tokens: null, total_tokens: null, economic_status: 'NO_EXECUTION', computed_cost_usd: null, cost_bearer: null, evidence_truncated: false, models_truncated: false, providers_truncated: false, model_mix: [], provider_mix: [], recent_projects: [] };
   await page.route("**/*", (route) => { const u = new URL(route.request().url()); return ["127.0.0.1", "localhost"].includes(u.hostname) ? route.continue() : route.abort(); }); });
@@ -142,9 +167,9 @@ test('preview is off by default and browser state cannot enable it', async ({ pa
   await page.context().addCookies([{ name: 'JOUS_SYNTHETIC_PREVIEW', value: 'true', url: base }]);
   await page.goto('/overview?JOUS_SYNTHETIC_PREVIEW=true');
   await expect(page).toHaveURL(/\/login/);
-  await expect(page.getByText('Development • Synthetic Data')).toHaveCount(0);
+  await expect(page.getByText('Development â€¢ Synthetic Data')).toHaveCount(0);
   await login(page);
-  await expect(page.getByText('Development • Synthetic Data')).toHaveCount(0);
+  await expect(page.getByText('Development â€¢ Synthetic Data')).toHaveCount(0);
   await expect(page.getByText('First organization')).toBeVisible();
 });
 
@@ -385,4 +410,25 @@ test("server page navigation with stalled refresh is bounded and fails closed", 
   expect(observations).toHaveLength(0);
   expect(abortedAuth).toBeGreaterThan(0);
   await expect(page.getByLabel("Project name")).toHaveCount(0);
+});
+test("OpenAI transmission authorization requires explicit purpose consent and supports list, grant and revoke", async ({ page, request }) => {
+  const stamp = new Date().toISOString();
+  providerConnections = [{ id: connectionFixtureId, provider_id: "openai", authorization_type: "API_KEY", status: "ACTIVE", validation_status: "NOT_VALIDATED", credential_version: 1, display_label: "Team OpenAI", created_at: stamp, updated_at: stamp, last_validated_at: null, revoked_at: null }];
+  await expect((await request.post(`/api/providers/openai/connections/${connectionFixtureId}/transmission-authorizations`, { headers: { origin: base }, data: { purposes: ["OPENAI_INPUT_COUNT"] } })).status()).toBe(401);
+  await fixtureSession(page); await page.goto("/providers");
+  await expect(page.getByText("No transmission authorization. No customer data may be sent under this connection.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Grant selected authorization" })).toBeDisabled();
+  await page.getByLabel("OpenAI input count").check();
+  await page.getByLabel("OpenAI Responses execution").check();
+  await page.getByRole("button", { name: "Grant selected authorization" }).click();
+  await expect(page.getByText(/Active authorization.*v1/)).toBeVisible();
+  const grant = observations.find((item) => item.url === `/api/providers/openai/connections/${connectionFixtureId}/transmission-authorizations` && item.method === "POST");
+  expect(grant?.body).toBe(JSON.stringify({ purposes: ["OPENAI_INPUT_COUNT", "OPENAI_RESPONSES_EXECUTION"] }));
+  expect(grant?.headers.authorization).toMatch(/^Bearer /);
+  await page.getByRole("button", { name: "Revoke authorization" }).click();
+  await expect(page.getByText(/Revoked authorization.*v1/)).toBeVisible();
+  expect(observations.some((item) => item.url === `/api/providers/openai/connections/transmission-authorizations/${authorizationFixtureId}/revoke` && item.method === "POST")).toBe(true);
+  expect((await page.request.post("/api/providers/openai/connections/77777777-7777-4777-8777-777777777777/transmission-authorizations", { headers: { origin: base }, data: { purposes: ["OPENAI_INPUT_COUNT"] } })).status()).toBe(404);
+  expect((await page.request.get("/api/providers/openai/connections/77777777-7777-4777-8777-777777777777/transmission-authorizations")).status()).toBe(404);
+  expect((await page.request.post(`/api/providers/openai/connections/${connectionFixtureId}/transmission-authorizations`, { data: { purposes: ["OPENAI_RESPONSES_EXECUTION"] } })).status()).toBe(403);
 });

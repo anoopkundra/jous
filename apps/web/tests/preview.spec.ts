@@ -34,3 +34,13 @@ test('synthetic application remains read-only and fails closed', async ({ page, 
   expect((await request.get('/api/projects/99999999-9999-4999-8999-999999999999')).status()).toBe(404);
   expect((await request.get('/api/me')).status()).toBe(200);
 });
+test('synthetic provider preview never exposes transmission consent or sends provider requests', async ({ page, request }) => {
+  await page.route('**/*', route => ['127.0.0.1', 'localhost'].includes(new URL(route.request().url()).hostname) ? route.continue() : route.abort());
+  await page.goto('/providers');
+  await expect(page.getByText('SYNTHETIC PROVIDER STATE')).toBeVisible();
+  await expect(page.getByLabel('OpenAI API credential')).toHaveCount(0);
+  await expect(page.getByText('Customer transmission authorization')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Grant selected authorization' })).toHaveCount(0);
+  expect((await request.get('/api/providers/openai/connections')).status()).toBe(200);
+  expect((await request.post('/api/providers/openai/connections/55555555-5555-4555-8555-555555555555/transmission-authorizations', { headers: { origin: base }, data: { purposes: ['OPENAI_INPUT_COUNT'] } })).status()).toBe(404);
+});
